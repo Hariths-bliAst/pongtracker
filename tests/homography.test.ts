@@ -5,6 +5,12 @@ import {
   classifyTablePoint,
   velocityToKmh,
 } from '../src/cv/analytics';
+import {
+  projectTable3D,
+  solveCameraPose3D,
+  solveXYAtHeightZ,
+  solveXZAtDepthY,
+} from '../src/cv/camera3d';
 import { BallDetector } from '../src/cv/detector';
 import {
   computeTableHomography,
@@ -294,5 +300,87 @@ describe('BallDetector indoor lighting', () => {
     );
     expect(orangeHit).not.toBeNull();
     expect(orangeHit!.x).toBeCloseTo(60 / w, 1);
+  });
+});
+
+describe('camera3d side-view projective math', () => {
+  // Low side-elevated perspective approximating the user's real Nittaku table screenshot
+  const sideCorners: [Point2D, Point2D, Point2D, Point2D] = [
+    { x: 0.26, y: 0.45 },
+    { x: 0.73, y: 0.46 },
+    { x: 0.94, y: 0.61 },
+    { x: 0.06, y: 0.56 },
+  ];
+
+  it('solves side-view pose, round-trips 3D height Z and ground XY, and detects airspace ROI', () => {
+    const pose = solveCameraPose3D(sideCorners);
+    expect(pose.isSideView).toBe(true);
+    expect(pose.elevationDeg).toBeGreaterThan(5);
+    expect(pose.elevationDeg).toBeLessThan(58);
+
+    // +Z must point UP (smaller Y in Y-down image space)
+    const baseNet = projectTable3D(pose, { x: 137, y: 76.25, z: 0 });
+    const topNet = projectTable3D(pose, { x: 137, y: 76.25, z: 15.25 });
+    expect(topNet.y).toBeLessThan(baseNet.y);
+
+    // Round-trip 3D aerial point via solveXZAtDepthY
+    const testAerial = { x: 195, y: 76.25, z: 24 };
+    const pxAerial = projectTable3D(pose, testAerial);
+    const solvedXZ = solveXZAtDepthY(pose, pxAerial, 76.25);
+    expect(solvedXZ.x).toBeCloseTo(testAerial.x, 1);
+    expect(solvedXZ.z).toBeCloseTo(testAerial.z, 1);
+
+    // Round-trip bounce landing point via solveXYAtHeightZ
+    const testBounce = { x: 220, y: 110, z: 2 };
+    const pxBounce = projectTable3D(pose, testBounce);
+    const solvedXY = solveXYAtHeightZ(pose, pxBounce, 2);
+    expect(solvedXY.x).toBeCloseTo(testBounce.x, 1);
+    expect(solvedXY.y).toBeCloseTo(testBounce.y, 1);
+
+    // Refine with explicit clicked netTop anchor
+    const customNetTop = { x: topNet.x, y: baseNet.y - (baseNet.y - topNet.y) * 1.15 };
+    const refined = solveCameraPose3D(sideCorners, customNetTop);
+    const projNet = projectTable3D(refined, { x: 137, y: 76.25, z: 15.25 });
+    expect(projNet.y).toBeCloseTo(customNetTop.y, 3);
+
+    // Airspace ROI must extend well above the table top edges (TL.y = 0.45)
+    const roi = expandQuadToRoi(sideCorners, 0.08);
+    expect(roi[0].y).toBeLessThan(0.2);
+    expect(roi[1].y).toBeLessThan(0.2);
+    // Keep bottom margin tight to mask out table legs/floor
+    expect(roi[2].y).toBeCloseTo(0.65, 2);
+  });
+
+  it('detects side-view gravity bounce near tabletop', () => {
+    const bd = new BounceDetector(150);
+    // Falling downward (+vyImg) approaching table
+    expect(
+      bd.update({
+        t: 0,
+        tableX: 180,
+        tableY: 76.25,
+        vx: 400,
+        vy: 0,
+        speedKmh: 14.4,
+        vyImg: 0.32,
+        measuredZCm: 9,
+        isSideView: true,
+      }).bounce,
+    ).toBeNull();
+    // Rebounding upward (-vyImg) near tabletop -> triggers bounce!
+    const hit = bd.update({
+      t: 25,
+      tableX: 192,
+      tableY: 76.25,
+      vx: 380,
+      vy: 0,
+      speedKmh: 13.7,
+      vyImg: -0.22,
+      measuredZCm: 3.5,
+      isSideView: true,
+    });
+    expect(hit.bounce).not.toBeNull();
+    expect(hit.bounce?.side).toBe('near');
+    expect(hit.bounce?.inBounds).toBe(true);
   });
 });

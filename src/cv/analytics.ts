@@ -29,17 +29,25 @@ interface MotionSample {
   vx: number;
   vy: number;
   speedKmh: number;
+  /** Optional image-space vertical velocity (normalized Y/s, +downward) for side-view gravity bounce */
+  vyImg?: number;
+  /** Optional optically solved height Z (cm) above tabletop */
+  measuredZCm?: number;
+  /** True when tracking from a side-elevated 3D camera angle */
+  isSideView?: boolean;
 }
 
 let bounceSeq = 1;
 
 /**
- * Detects bounces from velocity sign flips and deceleration/acceleration peaks,
- * and estimates parabolic height Z (cm) between bounces.
+ * Detects bounces from velocity sign flips, deceleration/acceleration peaks,
+ * or side-view image-space gravity reversals near the table plane.
  */
 export class BounceDetector {
   private prev: MotionSample | null = null;
   private prevSpeed = 0;
+  private prevVyImg: number | null = null;
+  private smoothedZ = BALL_RADIUS_CM;
   private lastBounceT = -Infinity;
   private lastBounceSide: 'near' | 'far' | null = null;
   private readonly cooldownMs: number;
@@ -51,6 +59,8 @@ export class BounceDetector {
   reset(): void {
     this.prev = null;
     this.prevSpeed = 0;
+    this.prevVyImg = null;
+    this.smoothedZ = BALL_RADIUS_CM;
     this.lastBounceT = -Infinity;
     this.lastBounceSide = null;
   }
@@ -81,9 +91,21 @@ export class BounceDetector {
         const sharpDecelPeak =
           speedDropRatio > 0.22 && accelMag > 2600 && sample.speedKmh > 6;
 
+        // Side-view gravity reversal: ball moving down (+vyImg) rebounds upward (-vyImg) near tabletop
+        const heightCheck =
+          sample.measuredZCm === undefined || sample.measuredZCm < 16;
+        const sideViewGravityFlip = Boolean(
+          sample.isSideView &&
+            this.prevVyImg !== null &&
+            sample.vyImg !== undefined &&
+            this.prevVyImg > 0.16 &&
+            sample.vyImg < -0.04 &&
+            heightCheck,
+        );
+
         const inCooldown = sample.t - this.lastBounceT < this.cooldownMs;
 
-        if (!inCooldown && (vySignFlip || vxSignFlip || sharpDecelPeak)) {
+        if (!inCooldown && (sideViewGravityFlip || vySignFlip || vxSignFlip || sharpDecelPeak)) {
           const { inBounds, side } = classifyTablePoint(sample.tableX, sample.tableY);
           // Avoid emitting duplicate triggers on identical stationary side flip
           const isValidSideBounce =
@@ -105,8 +127,17 @@ export class BounceDetector {
       }
     }
 
-    const estZ = this.estimateZ(sample, bounce !== null);
+    let estZ: number;
+    if (sample.isSideView && sample.measuredZCm !== undefined && Number.isFinite(sample.measuredZCm)) {
+      const clampedZ = Math.max(BALL_RADIUS_CM, Math.min(75, sample.measuredZCm));
+      this.smoothedZ = bounce ? BALL_RADIUS_CM : this.smoothedZ * 0.35 + clampedZ * 0.65;
+      estZ = this.smoothedZ;
+    } else {
+      estZ = this.estimateZ(sample, bounce !== null);
+    }
+
     this.prevSpeed = sample.speedKmh;
+    this.prevVyImg = sample.vyImg ?? null;
     this.prev = sample;
     return { bounce, estZ };
   }

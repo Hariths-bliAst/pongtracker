@@ -11,6 +11,9 @@ export interface TableCalibration {
   roiPolygon: Point2D[];
   ballColor: 'white' | 'orange';
   threshold: number;
+  /** Optional normalized [0..1] pixel of top-center of net (137, 76.25, 15.25) cm for 3D height anchor */
+  netTop?: Point2D;
+  cameraMode?: 'auto' | 'side3d' | 'overhead';
   updatedAt: string;
 }
 
@@ -105,6 +108,8 @@ export type WorkerOutMessage =
       type: 'READY';
       validCalibration: boolean;
       reason?: string;
+      elevationDeg?: number;
+      activeCameraMode?: 'side3d' | 'overhead';
     }
   | {
       type: 'TELEMETRY';

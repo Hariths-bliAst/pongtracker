@@ -1,12 +1,15 @@
 /// <reference lib="webworker" />
-import { BounceDetector, velocityToKmh } from './analytics';
-import { BallDetector, PROC_HEIGHT, PROC_WIDTH } from './detector';
+import { BALL_RADIUS_CM, CENTER_Y_CM, TABLE_LENGTH_CM, TABLE_WIDTH_CM } from '../scene/tableGeometry';
+import { BounceDetector, classifyTablePoint, velocityToKmh } from './analytics';
 import {
-  computeTableHomography,
-  type Matrix3x3,
-  pixelToTable,
-  tableToPixel,
-} from './homography';
+  type CameraPose3D,
+  projectTable3D,
+  solveCameraPose3D,
+  solveXYAtHeightZ,
+  solveXZAtDepthY,
+} from './camera3d';
+import { BallDetector, PROC_HEIGHT, PROC_WIDTH } from './detector';
+import { pixelToTable, tableToPixel } from './homography';
 import { KalmanFilter2D } from './kalman';
 import { rasterizeRoiMask } from './roiMask';
 import type {
@@ -28,12 +31,16 @@ if (typeof OffscreenCanvas !== 'undefined') {
   ctx = canvas.getContext('2d', { willReadFrequently: true });
 }
 
-let H: Matrix3x3 | null = null;
-let HInv: Matrix3x3 | null = null;
+let pose: CameraPose3D | null = null;
+let activeCameraMode: 'side3d' | 'overhead' = 'overhead';
 let roiMask: Uint8Array = new Uint8Array(PROC_WIDTH * PROC_HEIGHT).fill(1);
 let calibration: TableCalibration | null = null;
 
 let lastFrameT = -1;
+let prevPy: number | null = null;
+let lastEstZ = BALL_RADIUS_CM;
+let trackedDepthY = CENTER_Y_CM;
+
 let fpsWindowStart = performance.now();
 let fpsFrameCount = 0;
 let measuredFps = 0;
@@ -45,14 +52,25 @@ function post(msg: WorkerOutMessage): void {
 function applyCalibration(cal: TableCalibration): void {
   calibration = cal;
   try {
-    const res = computeTableHomography(cal.corners);
-    H = res.H;
-    HInv = res.HInv;
+    pose = solveCameraPose3D(cal.corners, cal.netTop);
+    const modePref = cal.cameraMode ?? 'auto';
+    activeCameraMode =
+      modePref === 'side3d'
+        ? 'side3d'
+        : modePref === 'overhead'
+          ? 'overhead'
+          : pose.isSideView
+            ? 'side3d'
+            : 'overhead';
     roiMask = rasterizeRoiMask(cal.roiPolygon, PROC_WIDTH, PROC_HEIGHT);
-    post({ type: 'READY', validCalibration: true });
+    post({
+      type: 'READY',
+      validCalibration: true,
+      elevationDeg: pose.elevationDeg,
+      activeCameraMode,
+    });
   } catch (err) {
-    H = null;
-    HInv = null;
+    pose = null;
     post({
       type: 'READY',
       validCalibration: false,
@@ -66,7 +84,7 @@ function processRgba(
   t: number,
   procStart: number,
 ): void {
-  if (!calibration || !H || !HInv) {
+  if (!calibration || !pose) {
     post({
       type: 'TELEMETRY',
       t,
@@ -82,9 +100,15 @@ function processRgba(
   const dtSec = lastFrameT >= 0 ? Math.max(0.004, Math.min(0.1, (t - lastFrameT) / 1000)) : 1 / 60;
   lastFrameT = t;
 
+  const isSide3D = activeCameraMode === 'side3d';
+
   // Provide predicted pixel hint to bias detector near Kalman track
   const predTable = kalman.getPredictedPosition(dtSec);
-  const predNormPt = predTable ? tableToPixel(HInv, predTable) : null;
+  const predNormPt = predTable
+    ? isSide3D
+      ? projectTable3D(pose, { x: predTable.x, y: predTable.y, z: lastEstZ })
+      : tableToPixel(pose.HInv, predTable)
+    : null;
 
   const candidate = detector.detect(
     rgba,
@@ -96,7 +120,52 @@ function processRgba(
     predNormPt,
   );
 
-  const measTablePt = candidate ? pixelToTable(H, { x: candidate.x, y: candidate.y }) : null;
+  let measTablePt = null;
+  let measuredZCm: number | undefined;
+  let vyImg: number | undefined;
+  let groundAtBounce: { x: number; y: number } | null = null;
+
+  if (candidate) {
+    const normPt = { x: candidate.x, y: candidate.y };
+    if (prevPy !== null) {
+      vyImg = (candidate.y - prevPy) / dtSec;
+    }
+    prevPy = candidate.y;
+
+    if (isSide3D) {
+      // Exact ground-plane point assuming ball rests on table (Z = BALL_RADIUS_CM)
+      const groundPt = solveXYAtHeightZ(pose, normPt, BALL_RADIUS_CM);
+      if (
+        Number.isFinite(groundPt.x) &&
+        Number.isFinite(groundPt.y) &&
+        groundPt.x >= -25 &&
+        groundPt.x <= TABLE_LENGTH_CM + 25 &&
+        groundPt.y >= -15 &&
+        groundPt.y <= TABLE_WIDTH_CM + 15
+      ) {
+        groundAtBounce = groundPt;
+        // Blend depth gently when ball passes near table height
+        const estAtCurrentY = solveXZAtDepthY(pose, normPt, trackedDepthY);
+        if (Number.isFinite(estAtCurrentY.z) && estAtCurrentY.z < 18) {
+          trackedDepthY = trackedDepthY * 0.72 + groundPt.y * 0.28;
+          trackedDepthY = Math.max(-15, Math.min(168, trackedDepthY));
+        }
+      }
+
+      const xz = solveXZAtDepthY(pose, normPt, trackedDepthY);
+      if (Number.isFinite(xz.x) && Number.isFinite(xz.z)) {
+        measTablePt = { x: xz.x, y: trackedDepthY };
+        measuredZCm = Math.max(BALL_RADIUS_CM, Math.min(75, xz.z));
+      } else {
+        measTablePt = pixelToTable(pose.H, normPt);
+      }
+    } else {
+      measTablePt = pixelToTable(pose.H, normPt);
+    }
+  } else {
+    prevPy = null;
+  }
+
   const kOut = kalman.step(measTablePt, dtSec);
 
   let sample: BallSample | null = null;
@@ -111,10 +180,31 @@ function processRgba(
       vx: kOut.vx,
       vy: kOut.vy,
       speedKmh,
+      vyImg,
+      measuredZCm,
+      isSideView: isSide3D,
     });
-    bounce = bounceResult.bounce;
 
-    const projPx = tableToPixel(HInv, { x: kOut.x, y: kOut.y });
+    bounce = bounceResult.bounce;
+    lastEstZ = bounceResult.estZ;
+
+    // On side-view bounce, snap exact landing coordinates to the Z = BALL_RADIUS_CM ground plane
+    if (bounce && isSide3D && groundAtBounce) {
+      const cls = classifyTablePoint(groundAtBounce.x, groundAtBounce.y);
+      trackedDepthY = Math.max(-15, Math.min(168, groundAtBounce.y));
+      bounce = {
+        ...bounce,
+        tableX: groundAtBounce.x,
+        tableY: groundAtBounce.y,
+        inBounds: cls.inBounds,
+        side: cls.side,
+      };
+    }
+
+    const projPx = isSide3D
+      ? projectTable3D(pose, { x: kOut.x, y: kOut.y, z: lastEstZ })
+      : tableToPixel(pose.HInv, { x: kOut.x, y: kOut.y });
+
     const px = candidate ? candidate.x : Number.isFinite(projPx.x) ? projPx.x : 0.5;
     const py = candidate ? candidate.y : Number.isFinite(projPx.y) ? projPx.y : 0.5;
 
@@ -124,7 +214,7 @@ function processRgba(
       py,
       tableX: kOut.x,
       tableY: kOut.y,
-      estZ: bounceResult.estZ,
+      estZ: lastEstZ,
       vx: kOut.vx,
       vy: kOut.vy,
       speedKmh,
@@ -168,6 +258,9 @@ self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
       kalman.reset();
       bounceDetector.reset();
       lastFrameT = -1;
+      prevPy = null;
+      lastEstZ = BALL_RADIUS_CM;
+      trackedDepthY = CENTER_Y_CM;
       return;
 
     case 'PROCESS_FRAME': {

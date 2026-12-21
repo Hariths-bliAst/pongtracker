@@ -59,6 +59,10 @@ export class BallDetector {
     visited.fill(0);
 
     // 1. Frame diff + color gate (skipping pixels outside ROI in O(1))
+    // Track total motion-diff ratio to guard against auto-exposure flicker jumps.
+    let roiPixels = 0;
+    let changedPixels = 0;
+
     for (let i = 0; i < pixelCount; i++) {
       const idx = i * 4;
       const r = rgba[idx];
@@ -68,8 +72,10 @@ export class BallDetector {
       const luma = (77 * r + 150 * g + 29 * b) >> 8;
 
       if (this.hasPrev && roiMask[i] !== 0) {
+        roiPixels++;
         const diff = luma > prevLuma[i] ? luma - prevLuma[i] : prevLuma[i] - luma;
         if (diff >= motionThresh) {
+          changedPixels++;
           let colorPass = false;
           if (isWhite) {
             const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
@@ -90,6 +96,11 @@ export class BallDetector {
 
     if (!this.hasPrev) {
       this.hasPrev = true;
+      return null;
+    }
+
+    // Auto-exposure flicker guard: if > 8% of ROI changed at once, skip this frame
+    if (roiPixels > 0 && changedPixels / roiPixels > 0.08) {
       return null;
     }
 

@@ -49,21 +49,56 @@ export function rasterizeRoiMask(
 }
 
 /**
- * Expands a 4-corner table quad radially outward from its centroid to form an ROI polygon
- * that retains a narrow outer margin around the table edges.
+ * Expands a 4-corner table quad into an ROI polygon.
+ * For side-elevated camera angles (vertical table span < 0.45), lifts the top ROI edge
+ * high into the flight airspace above the table & net while keeping the bottom margin tight
+ * to exclude table legs, shoes, and floor glare.
  */
 export function expandQuadToRoi(
   corners: [Point2D, Point2D, Point2D, Point2D],
   margin = 0.08,
 ): Point2D[] {
+  let minY = Infinity;
+  let maxY = -Infinity;
   let cx = 0;
   let cy = 0;
   for (const p of corners) {
     cx += p.x;
     cy += p.y;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
   }
   cx /= 4;
   cy /= 4;
+
+  const spanY = maxY - minY;
+  const isSideElevated = spanY < 0.45;
+
+  if (isSideElevated) {
+    const airspaceLift = Math.max(0.28, spanY * 1.4);
+    const sidePad = Math.max(0.05, margin * 0.75);
+    const bottomPad = 0.04;
+    const [tl, tr, br, bl] = corners;
+
+    return [
+      {
+        x: Math.max(0.01, tl.x - sidePad),
+        y: Math.max(0.02, tl.y - airspaceLift),
+      },
+      {
+        x: Math.min(0.99, tr.x + sidePad),
+        y: Math.max(0.02, tr.y - airspaceLift),
+      },
+      {
+        x: Math.min(0.99, br.x + sidePad * 0.6),
+        y: Math.min(0.98, br.y + bottomPad),
+      },
+      {
+        x: Math.max(0.01, bl.x - sidePad * 0.6),
+        y: Math.min(0.98, bl.y + bottomPad),
+      },
+    ];
+  }
 
   return corners.map((p) => {
     const dx = p.x - cx;

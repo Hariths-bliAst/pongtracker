@@ -8,6 +8,8 @@ import {
   Crosshair,
   Download,
   Flag,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   QrCode,
@@ -17,14 +19,17 @@ import {
   Sliders,
   Sparkles,
   Trash2,
+  Undo2,
   Video,
   Wifi,
   X,
   XCircle,
 } from 'lucide-react';
 import { frameBuffer, useAppStore } from '../app/store';
+import { projectTable3D, solveCameraPose3D } from '../cv/camera3d';
 import { validateCorners } from '../cv/homography';
 import { expandQuadToRoi } from '../cv/roiMask';
+import { CENTER_Y_CM, NET_HEIGHT_CM, NET_X_CM, TABLE_LENGTH_CM, TABLE_WIDTH_CM } from '../scene/tableGeometry';
 import { HeatmapCanvas } from '../scene/HeatmapCanvas';
 import { TableScene } from '../scene/TableScene';
 import { exportSessionCSV, exportSessionJSON } from '../storage/exporter';
@@ -37,6 +42,12 @@ import type {
 import { DashboardPeerHost, normalizeRoomCode } from '../webrtc/peerClient';
 
 const CORNER_LABELS = ['TL', 'TR', 'BR', 'BL'];
+const CORNER_PROMPTS = [
+  'Step 1/4: Tap FAR-LEFT corner (TL)',
+  'Step 2/4: Tap FAR-RIGHT corner (TR)',
+  'Step 3/4: Tap NEAR-RIGHT corner (BR)',
+  'Step 4/4: Tap NEAR-LEFT corner (BL)',
+];
 
 interface SimState {
   x: number;
@@ -97,6 +108,11 @@ export function Dashboard() {
 
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('iso');
   const [editMode, setEditMode] = useState<'none' | 'corners' | 'roi'>('none');
+  const [tapStep, setTapStep] = useState<number | null>(null);
+  const [tapDraft, setTapDraft] = useState<Point2D[]>([]);
+  const [calExpanded, setCalExpanded] = useState(false);
+  const [solvedElevationDeg, setSolvedElevationDeg] = useState<number | null>(null);
+  const [activeCameraMode, setActiveCameraMode] = useState<'side3d' | 'overhead'>('overhead');
   const [showRoiMask, setShowRoiMask] = useState(true);
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrUrl, setQrUrl] = useState('');
@@ -104,9 +120,10 @@ export function Dashboard() {
   const [simEnabled, setSimEnabled] = useState(false);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const hasRemoteStream = Boolean(remoteStream);
-  const [dragTarget, setDragTarget] = useState<{ kind: 'corner' | 'roi'; idx: number } | null>(null);
+  const [dragTarget, setDragTarget] = useState<{ kind: 'corner' | 'roi' | 'net'; idx: number } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const calContainerRef = useRef<HTMLDivElement | null>(null);
   const simCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlaySvgRef = useRef<SVGSVGElement | null>(null);
   const workerRef = useRef<Worker | null>(null);
@@ -162,6 +179,8 @@ export function Dashboard() {
       const msg = event.data;
       if (msg.type === 'READY') {
         setCalibrationStatus(msg.validCalibration, msg.reason ?? null);
+        if (typeof msg.elevationDeg === 'number') setSolvedElevationDeg(msg.elevationDeg);
+        if (msg.activeCameraMode) setActiveCameraMode(msg.activeCameraMode);
         return;
       }
       if (msg.type === 'TELEMETRY') {
@@ -511,9 +530,32 @@ export function Dashboard() {
     return () => window.removeEventListener('keydown', onKey);
   }, [frozenSummary, replayPlaying, setReplayPlaying, triggerOutcome]);
 
-  // Interactive SVG Calibration Pointer Handlers
-  const getNormalizedPoint = useCallback((e: ReactPointerEvent<SVGSVGElement>): Point2D | null => {
-    const rect = overlaySvgRef.current?.getBoundingClientRect();
+  // Compute live 3D camera pose for wireframe net & perspective center line overlay
+  const livePose3D = useMemo(() => {
+    try {
+      return solveCameraPose3D(calibration.corners, calibration.netTop);
+    } catch {
+      return null;
+    }
+  }, [calibration.corners, calibration.netTop]);
+
+  const netWireframe = useMemo(() => {
+    if (!livePose3D) return null;
+    const baseFar = projectTable3D(livePose3D, { x: NET_X_CM, y: 0, z: 0 });
+    const topFar = projectTable3D(livePose3D, { x: NET_X_CM, y: 0, z: NET_HEIGHT_CM });
+    const topNear = projectTable3D(livePose3D, { x: NET_X_CM, y: TABLE_WIDTH_CM, z: NET_HEIGHT_CM });
+    const baseNear = projectTable3D(livePose3D, { x: NET_X_CM, y: TABLE_WIDTH_CM, z: 0 });
+    const topCenter =
+      calibration.netTop ??
+      projectTable3D(livePose3D, { x: NET_X_CM, y: CENTER_Y_CM, z: NET_HEIGHT_CM });
+    const centerLeft = projectTable3D(livePose3D, { x: 0, y: CENTER_Y_CM, z: 0 });
+    const centerRight = projectTable3D(livePose3D, { x: TABLE_LENGTH_CM, y: CENTER_Y_CM, z: 0 });
+    return { baseFar, topFar, topNear, baseNear, topCenter, centerLeft, centerRight };
+  }, [livePose3D, calibration.netTop]);
+
+  // Interactive Pointer Handlers (normalized against undistorted calibration container)
+  const getNormalizedPoint = useCallback((e: { clientX: number; clientY: number }): Point2D | null => {
+    const rect = calContainerRef.current?.getBoundingClientRect();
     if (!rect || rect.width === 0 || rect.height === 0) return null;
     return {
       x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
@@ -521,12 +563,34 @@ export function Dashboard() {
     };
   }, []);
 
-  const handleSvgPointerDown = (e: ReactPointerEvent<SVGSVGElement>) => {
-    if (editMode !== 'roi') return;
+  const handleContainerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     const pt = getNormalizedPoint(e);
     if (!pt) return;
-    // Append vertex only when clicking empty space (not dragging existing vertex)
-    if ((e.target as Element).tagName === 'svg' || (e.target as Element).tagName === 'polygon') {
+
+    // Guided 4-corner tap placement wizard
+    if (tapStep !== null) {
+      e.preventDefault();
+      const nextDraft = [...tapDraft.slice(0, tapStep), pt];
+      if (nextDraft.length >= 4) {
+        const quad = nextDraft.slice(0, 4) as [Point2D, Point2D, Point2D, Point2D];
+        updateCalibration({
+          ...calibration,
+          corners: quad,
+          roiPolygon: expandQuadToRoi(quad, 0.08),
+          netTop: undefined,
+        });
+        setTapStep(null);
+        setTapDraft([]);
+        setEditMode('corners');
+      } else {
+        setTapDraft(nextDraft);
+        setTapStep(nextDraft.length);
+      }
+      return;
+    }
+
+    // ROI polygon vertex append when clicking empty space
+    if (editMode === 'roi' && (e.target === e.currentTarget || (e.target as Element).tagName === 'svg' || (e.target as Element).tagName === 'polygon')) {
       updateCalibration({
         ...calibration,
         roiPolygon: [...calibration.roiPolygon, pt],
@@ -534,8 +598,20 @@ export function Dashboard() {
     }
   };
 
-  const handleSvgPointerMove = (e: ReactPointerEvent<SVGSVGElement>) => {
+  const handleHandlePointerDown = (
+    kind: 'corner' | 'roi' | 'net',
+    idx: number,
+    e: ReactPointerEvent<HTMLButtonElement>,
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragTarget({ kind, idx });
+  };
+
+  const handleHandlePointerMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
     if (!dragTarget) return;
+    e.stopPropagation();
     const pt = getNormalizedPoint(e);
     if (!pt) return;
 
@@ -543,6 +619,8 @@ export function Dashboard() {
       const nextCorners = [...calibration.corners] as [Point2D, Point2D, Point2D, Point2D];
       nextCorners[dragTarget.idx] = pt;
       updateCalibration({ ...calibration, corners: nextCorners });
+    } else if (dragTarget.kind === 'net') {
+      updateCalibration({ ...calibration, netTop: pt });
     } else {
       const nextRoi = [...calibration.roiPolygon];
       nextRoi[dragTarget.idx] = pt;
@@ -550,7 +628,11 @@ export function Dashboard() {
     }
   };
 
-  const handleSvgPointerUp = () => {
+  const handleHandlePointerUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
     setDragTarget(null);
   };
 
@@ -676,7 +758,7 @@ export function Dashboard() {
       {/* Main Split Workspace */}
       <main className="flex-1 p-3 sm:p-4 grid grid-cols-1 xl:grid-cols-12 gap-4 max-w-[1600px] w-full mx-auto">
         {/* Left/Center Column: 3D Trajectory + Live Video Calibration */}
-        <section className="xl:col-span-8 flex flex-col gap-4 min-w-0">
+        <section className={`${calExpanded ? 'xl:col-span-12' : 'xl:col-span-8'} flex flex-col gap-4 min-w-0`}>
           {/* 3D Trajectory Viewport */}
           <div className="rounded-2xl border border-slate-800 bg-slate-900/50 overflow-hidden flex flex-col">
             <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-800 bg-slate-900/80">
@@ -801,9 +883,20 @@ export function Dashboard() {
           {/* Live Video & 4-Corner Calibration Overlay */}
           <div className="rounded-2xl border border-slate-800 bg-slate-900/50 overflow-hidden flex flex-col">
             <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-800 bg-slate-900/80">
-              <div className="flex items-center gap-2 text-xs font-semibold">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
                 <Video className="w-3.5 h-3.5 text-cyan-400" />
                 <span>Overhead Camera & Calibration</span>
+                {calibrationValid && solvedElevationDeg !== null && (
+                  <span
+                    className={`text-[10px] font-mono-tabular font-semibold px-2 py-0.5 rounded-full border ${
+                      activeCameraMode === 'side3d'
+                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                        : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40'
+                    }`}
+                  >
+                    {activeCameraMode === 'side3d' ? 'Side-View 3D' : 'Overhead'} • {Math.round(solvedElevationDeg)}°
+                  </span>
+                )}
                 {!calibrationValid && (
                   <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40">
                     {calibrationError ?? 'Invalid quad'}
@@ -813,18 +906,45 @@ export function Dashboard() {
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
-                  onClick={() => setEditMode(editMode === 'corners' ? 'none' : 'corners')}
+                  onClick={() => {
+                    if (tapStep !== null) {
+                      setTapStep(null);
+                      setTapDraft([]);
+                    } else {
+                      setEditMode('none');
+                      setTapDraft([]);
+                      setTapStep(0);
+                    }
+                  }}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition ${
+                    tapStep !== null
+                      ? 'bg-amber-400 text-slate-950 border-amber-300'
+                      : 'bg-cyan-400/20 border-cyan-400/60 text-cyan-200 hover:bg-cyan-400/30'
+                  }`}
+                >
+                  <Crosshair className="w-3 h-3" />
+                  {tapStep !== null ? `Cancel (${tapStep + 1}/4)` : 'Tap 4 Corners'}
+                </button>
+                <button
+                  onClick={() => {
+                    setTapStep(null);
+                    setTapDraft([]);
+                    setEditMode(editMode === 'corners' ? 'none' : 'corners');
+                  }}
                   className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition ${
                     editMode === 'corners'
                       ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300'
                       : 'bg-slate-950 border-slate-700 text-slate-300'
                   }`}
                 >
-                  <Crosshair className="w-3 h-3" />
-                  4-Corners
+                  Edit Corners
                 </button>
                 <button
-                  onClick={() => setEditMode(editMode === 'roi' ? 'none' : 'roi')}
+                  onClick={() => {
+                    setTapStep(null);
+                    setTapDraft([]);
+                    setEditMode(editMode === 'roi' ? 'none' : 'roi');
+                  }}
                   className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition ${
                     editMode === 'roi'
                       ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
@@ -841,10 +961,19 @@ export function Dashboard() {
                     })
                   }
                   className="px-2 py-1 rounded-lg border border-slate-700 bg-slate-950 text-[10px] font-medium text-slate-300 hover:text-white"
-                  title="Auto-fit ROI polygon from 4 corners"
+                  title="Auto-fit airspace ROI polygon from 4 corners"
                 >
                   Auto-ROI
                 </button>
+                {calibration.netTop && (
+                  <button
+                    onClick={() => updateCalibration({ ...calibration, netTop: undefined })}
+                    className="px-2 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 text-[10px] font-medium text-amber-300"
+                    title="Reset custom net-top height anchor"
+                  >
+                    Reset Net
+                  </button>
+                )}
                 <button
                   onClick={() => setShowRoiMask((v) => !v)}
                   className={`px-2 py-1 rounded-lg border text-[10px] font-medium ${
@@ -855,10 +984,23 @@ export function Dashboard() {
                 >
                   {showRoiMask ? 'Hide Mask' : 'Show Mask'}
                 </button>
+                <button
+                  onClick={() => setCalExpanded((v) => !v)}
+                  className="p-1 rounded-lg border border-slate-700 bg-slate-950 text-slate-300 hover:text-white"
+                  title={calExpanded ? 'Shrink calibration view' : 'Expand calibration view'}
+                >
+                  {calExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                </button>
               </div>
             </div>
 
-            <div className="relative aspect-[16/9] max-h-[340px] w-full bg-slate-950 overflow-hidden">
+            <div
+              ref={calContainerRef}
+              onPointerDown={handleContainerPointerDown}
+              className={`relative aspect-video w-full bg-slate-950 overflow-hidden select-none ${
+                tapStep !== null || editMode === 'roi' ? 'cursor-crosshair touch-none' : ''
+              }`}
+            >
               {/* Remote WebRTC Video — kept mounted (opacity-0 when inactive) so mobile browsers never stall decoding */}
               <video
                 ref={videoRef}
@@ -950,18 +1092,35 @@ export function Dashboard() {
                 </div>
               )}
 
-              {/* Interactive SVG Calibration Overlay */}
+              {/* Guided 4-Corner Tap Wizard Floating Banner */}
+              {tapStep !== null && (
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-400 text-slate-950 shadow-xl font-bold text-xs whitespace-nowrap">
+                  <Crosshair className="w-4 h-4 shrink-0" />
+                  <span>{CORNER_PROMPTS[tapStep]}</span>
+                  {tapStep > 0 && (
+                    <button
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const prev = tapDraft.slice(0, -1);
+                        setTapDraft(prev);
+                        setTapStep(prev.length);
+                      }}
+                      className="ml-1 px-1.5 py-0.5 rounded bg-slate-950/15 hover:bg-slate-950/25 inline-flex items-center gap-0.5 text-[10px]"
+                    >
+                      <Undo2 className="w-3 h-3" />
+                      Undo
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* SVG Wireframe Overlay (non-interactive lines; touch handles are HTML buttons above!) */}
               <svg
                 ref={overlaySvgRef}
                 viewBox="0 0 1 1"
                 preserveAspectRatio="none"
-                onPointerDown={handleSvgPointerDown}
-                onPointerMove={handleSvgPointerMove}
-                onPointerUp={handleSvgPointerUp}
-                onPointerLeave={handleSvgPointerUp}
-                className={`absolute inset-0 w-full h-full touch-none ${
-                  editMode !== 'none' ? 'cursor-crosshair' : 'pointer-events-none'
-                }`}
+                className="absolute inset-0 w-full h-full pointer-events-none"
               >
                 {/* ROI Polygon */}
                 {showRoiMask && calibration.roiPolygon.length >= 3 && (
@@ -969,7 +1128,7 @@ export function Dashboard() {
                     points={calibration.roiPolygon.map((p) => `${p.x},${p.y}`).join(' ')}
                     fill="rgba(16, 185, 129, 0.08)"
                     stroke="rgba(16, 185, 129, 0.65)"
-                    strokeWidth="0.003"
+                    strokeWidth="0.0028"
                     strokeDasharray="0.012 0.008"
                   />
                 )}
@@ -978,19 +1137,50 @@ export function Dashboard() {
                 <polygon
                   points={calibration.corners.map((p) => `${p.x},${p.y}`).join(' ')}
                   fill="rgba(34, 211, 238, 0.06)"
-                  stroke={calibrationValid ? 'rgba(34, 211, 238, 0.9)' : 'rgba(244, 63, 94, 0.95)'}
-                  strokeWidth="0.004"
+                  stroke={calibrationValid ? 'rgba(34, 211, 238, 0.92)' : 'rgba(244, 63, 94, 0.95)'}
+                  strokeWidth="0.0032"
                 />
 
-                {/* Midline / Net preview */}
-                <line
-                  x1={(calibration.corners[0].x + calibration.corners[1].x) / 2}
-                  y1={(calibration.corners[0].y + calibration.corners[1].y) / 2}
-                  x2={(calibration.corners[3].x + calibration.corners[2].x) / 2}
-                  y2={(calibration.corners[3].y + calibration.corners[2].y) / 2}
-                  stroke="rgba(56, 189, 248, 0.55)"
-                  strokeWidth="0.0025"
-                />
+                {/* Tap-in-progress preview polyline */}
+                {tapStep !== null && tapDraft.length > 0 && (
+                  <polyline
+                    points={tapDraft.map((p) => `${p.x},${p.y}`).join(' ')}
+                    fill="none"
+                    stroke="#fbbf24"
+                    strokeWidth="0.004"
+                    strokeDasharray="0.01 0.008"
+                  />
+                )}
+
+                {/* Perspective Center Line & Live 3D Wireframe Net */}
+                {netWireframe ? (
+                  <g>
+                    <line
+                      x1={netWireframe.centerLeft.x}
+                      y1={netWireframe.centerLeft.y}
+                      x2={netWireframe.centerRight.x}
+                      y2={netWireframe.centerRight.y}
+                      stroke="rgba(248, 250, 252, 0.55)"
+                      strokeWidth="0.002"
+                      strokeDasharray="0.01 0.008"
+                    />
+                    <polygon
+                      points={`${netWireframe.baseFar.x},${netWireframe.baseFar.y} ${netWireframe.topFar.x},${netWireframe.topFar.y} ${netWireframe.topNear.x},${netWireframe.topNear.y} ${netWireframe.baseNear.x},${netWireframe.baseNear.y}`}
+                      fill="rgba(251, 191, 36, 0.12)"
+                      stroke="rgba(251, 191, 36, 0.9)"
+                      strokeWidth="0.0028"
+                    />
+                  </g>
+                ) : (
+                  <line
+                    x1={(calibration.corners[0].x + calibration.corners[1].x) / 2}
+                    y1={(calibration.corners[0].y + calibration.corners[1].y) / 2}
+                    x2={(calibration.corners[3].x + calibration.corners[2].x) / 2}
+                    y2={(calibration.corners[3].y + calibration.corners[2].y) / 2}
+                    stroke="rgba(56, 189, 248, 0.55)"
+                    strokeWidth="0.0025"
+                  />
+                )}
 
                 {/* Live detection reticle + bounding box */}
                 {liveCandidate && !frozenSummary && (
@@ -1007,63 +1197,94 @@ export function Dashboard() {
                     <circle
                       cx={liveCandidate.x}
                       cy={liveCandidate.y}
-                      r="0.02"
+                      r="0.018"
                       fill="none"
                       stroke="#10b981"
-                      strokeWidth="0.004"
+                      strokeWidth="0.0035"
                     />
                   </g>
                 )}
-
-                {/* Draggable corner handles */}
-                {editMode === 'corners' &&
-                  calibration.corners.map((pt, i) => (
-                    <g key={`c-${i}`}>
-                      <circle
-                        cx={pt.x}
-                        cy={pt.y}
-                        r="0.024"
-                        fill="rgba(34, 211, 238, 0.25)"
-                        stroke="#22d3ee"
-                        strokeWidth="0.005"
-                        className="cursor-grab pointer-events-auto"
-                        onPointerDown={(e) => {
-                          e.stopPropagation();
-                          setDragTarget({ kind: 'corner', idx: i });
-                        }}
-                      />
-                      <text
-                        x={pt.x}
-                        y={pt.y - 0.032}
-                        textAnchor="middle"
-                        fill="#e2e8f0"
-                        fontSize="0.03"
-                        fontWeight="bold"
-                      >
-                        {CORNER_LABELS[i]}
-                      </text>
-                    </g>
-                  ))}
-
-                {/* Draggable ROI vertices */}
-                {editMode === 'roi' &&
-                  calibration.roiPolygon.map((pt, i) => (
-                    <circle
-                      key={`r-${i}`}
-                      cx={pt.x}
-                      cy={pt.y}
-                      r="0.018"
-                      fill="#10b981"
-                      stroke="#020617"
-                      strokeWidth="0.004"
-                      className="cursor-grab pointer-events-auto"
-                      onPointerDown={(e) => {
-                        e.stopPropagation();
-                        setDragTarget({ kind: 'roi', idx: i });
-                      }}
-                    />
-                  ))}
               </svg>
+
+              {/* Tap-in-progress circular pin markers */}
+              {tapStep !== null &&
+                tapDraft.map((pt, i) => (
+                  <div
+                    key={`tap-${i}`}
+                    style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none z-10 flex flex-col items-center"
+                  >
+                    <div className="w-5 h-5 rounded-full bg-amber-400 border-2 border-slate-950 shadow-lg flex items-center justify-center text-[9px] font-black text-slate-950">
+                      {i + 1}
+                    </div>
+                  </div>
+                ))}
+
+              {/* Crisp Touch-Friendly HTML Drag Handles for 4 Corners + NET Height Anchor */}
+              {editMode === 'corners' && tapStep === null && (
+                <>
+                  {calibration.corners.map((pt, i) => (
+                    <button
+                      key={`c-${i}`}
+                      type="button"
+                      aria-label={`Drag corner ${CORNER_LABELS[i]}`}
+                      onPointerDown={(e) => handleHandlePointerDown('corner', i, e)}
+                      onPointerMove={handleHandlePointerMove}
+                      onPointerUp={handleHandlePointerUp}
+                      onPointerCancel={handleHandlePointerUp}
+                      style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 z-20 w-10 h-10 flex items-center justify-center touch-none cursor-grab active:cursor-grabbing group"
+                    >
+                      <span className="w-5 h-5 rounded-full bg-cyan-400/30 border-2 border-cyan-300 shadow-md flex items-center justify-center group-active:scale-125 transition-transform">
+                        <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                      </span>
+                      <span className="absolute -top-4 px-1 py-0 rounded bg-slate-950/90 border border-cyan-500/50 text-[9px] font-mono-tabular font-bold text-cyan-200 pointer-events-none">
+                        {CORNER_LABELS[i]}
+                      </span>
+                    </button>
+                  ))}
+
+                  {netWireframe && (
+                    <button
+                      type="button"
+                      aria-label="Drag net top height anchor"
+                      onPointerDown={(e) => handleHandlePointerDown('net', 0, e)}
+                      onPointerMove={handleHandlePointerMove}
+                      onPointerUp={handleHandlePointerUp}
+                      onPointerCancel={handleHandlePointerUp}
+                      style={{
+                        left: `${netWireframe.topCenter.x * 100}%`,
+                        top: `${netWireframe.topCenter.y * 100}%`,
+                      }}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 z-20 w-10 h-10 flex items-center justify-center touch-none cursor-grab active:cursor-grabbing group"
+                    >
+                      <span className="w-4 h-4 rotate-45 bg-amber-400/40 border-2 border-amber-300 shadow-md group-active:scale-125 transition-transform" />
+                      <span className="absolute -top-4 px-1 py-0 rounded bg-slate-950/90 border border-amber-400/60 text-[9px] font-mono-tabular font-bold text-amber-300 pointer-events-none">
+                        NET
+                      </span>
+                    </button>
+                  )}
+                </>
+              )}
+
+              {/* Touch-Friendly HTML Drag Handles for ROI Polygon Vertices */}
+              {editMode === 'roi' &&
+                tapStep === null &&
+                calibration.roiPolygon.map((pt, i) => (
+                  <button
+                    key={`r-${i}`}
+                    type="button"
+                    aria-label={`Drag ROI vertex ${i + 1}`}
+                    onPointerDown={(e) => handleHandlePointerDown('roi', i, e)}
+                    onPointerMove={handleHandlePointerMove}
+                    onPointerUp={handleHandlePointerUp}
+                    onPointerCancel={handleHandlePointerUp}
+                    style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 z-20 w-9 h-9 flex items-center justify-center touch-none cursor-grab active:cursor-grabbing"
+                  >
+                    <span className="w-4 h-4 rounded-full bg-emerald-400 border-2 border-slate-950 shadow-md" />
+                  </button>
+                ))}
             </div>
 
             {/* Calibration Controls & Presets Footer */}
@@ -1155,7 +1376,7 @@ export function Dashboard() {
         </section>
 
         {/* Right Telemetry & Actions Sidebar */}
-        <aside className="xl:col-span-4 flex flex-col gap-4 min-w-0">
+        <aside className={`${calExpanded ? 'xl:col-span-12' : 'xl:col-span-4'} flex flex-col gap-4 min-w-0`}>
           {/* SCORE / OUT Trigger Card */}
           <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
             <div className="flex items-center justify-between">
