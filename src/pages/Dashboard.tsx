@@ -1328,6 +1328,18 @@ export function Dashboard() {
                 <span className="font-mono-tabular w-6">{calibration.threshold}</span>
               </label>
 
+              <button
+                onClick={() => {
+                  workerRef.current?.postMessage({ type: 'RESET' });
+                  resetRally();
+                }}
+                className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 hover:border-cyan-400 text-[10px] font-semibold text-slate-300 hover:text-cyan-200 flex items-center gap-1"
+                title="Refresh static background model & clear live track"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Reset BG
+              </button>
+
               <div className="flex items-center gap-1.5 ml-auto flex-wrap">
                 <select
                   value={calibration.id}

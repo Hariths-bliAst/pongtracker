@@ -1,6 +1,10 @@
 /// <reference lib="webworker" />
-import { BALL_RADIUS_CM, CENTER_Y_CM, TABLE_LENGTH_CM, TABLE_WIDTH_CM } from '../scene/tableGeometry';
-import { BounceDetector, classifyTablePoint, velocityToKmh } from './analytics';
+import {
+  BALL_RADIUS_CM,
+  CENTER_Y_CM,
+  TABLE_LENGTH_CM,
+  TABLE_WIDTH_CM,
+} from '../scene/tableGeometry';
 import {
   type CameraPose3D,
   projectTable3D,
@@ -10,18 +14,17 @@ import {
 } from './camera3d';
 import { BallDetector, PROC_HEIGHT, PROC_WIDTH } from './detector';
 import { pixelToTable, tableToPixel } from './homography';
-import { KalmanFilter2D } from './kalman';
+import { BallisticTracker3D, type Measurement3D } from './physicsTracker';
 import { rasterizeRoiMask } from './roiMask';
 import type {
-  BallSample,
+  Point2D,
   TableCalibration,
   WorkerInMessage,
   WorkerOutMessage,
 } from '../types/telemetry';
 
 const detector = new BallDetector(PROC_WIDTH, PROC_HEIGHT);
-const kalman = new KalmanFilter2D();
-const bounceDetector = new BounceDetector();
+const tracker = new BallisticTracker3D();
 
 let canvas: OffscreenCanvas | null = null;
 let ctx: OffscreenCanvasRenderingContext2D | null = null;
@@ -33,12 +36,12 @@ if (typeof OffscreenCanvas !== 'undefined') {
 
 let pose: CameraPose3D | null = null;
 let activeCameraMode: 'side3d' | 'overhead' = 'overhead';
+let expectedBallDiamPx = 7;
 let roiMask: Uint8Array = new Uint8Array(PROC_WIDTH * PROC_HEIGHT).fill(1);
 let calibration: TableCalibration | null = null;
 
 let lastFrameT = -1;
-let prevPy: number | null = null;
-let lastEstZ = BALL_RADIUS_CM;
+let prevMatchedPy: number | null = null;
 let trackedDepthY = CENTER_Y_CM;
 
 let fpsWindowStart = performance.now();
@@ -49,10 +52,25 @@ function post(msg: WorkerOutMessage): void {
   self.postMessage(msg);
 }
 
+function estimateBallDiameterPx(corners: [Point2D, Point2D, Point2D, Point2D]): number {
+  const topWidthPx = Math.hypot(
+    (corners[1].x - corners[0].x) * PROC_WIDTH,
+    (corners[1].y - corners[0].y) * PROC_HEIGHT,
+  );
+  const botWidthPx = Math.hypot(
+    (corners[2].x - corners[3].x) * PROC_WIDTH,
+    (corners[2].y - corners[3].y) * PROC_HEIGHT,
+  );
+  const avgWidthPx = (topWidthPx + botWidthPx) * 0.5;
+  const rawDiam = (4.0 / TABLE_LENGTH_CM) * avgWidthPx;
+  return Math.max(4, Math.min(16, rawDiam * 1.35));
+}
+
 function applyCalibration(cal: TableCalibration): void {
   calibration = cal;
   try {
     pose = solveCameraPose3D(cal.corners, cal.netTop);
+    expectedBallDiamPx = estimateBallDiameterPx(cal.corners);
     const modePref = cal.cameraMode ?? 'auto';
     activeCameraMode =
       modePref === 'side3d'
@@ -97,130 +115,139 @@ function processRgba(
     return;
   }
 
-  const dtSec = lastFrameT >= 0 ? Math.max(0.004, Math.min(0.1, (t - lastFrameT) / 1000)) : 1 / 60;
+  const dtSec = lastFrameT >= 0 ? Math.max(0.004, Math.min(0.08, (t - lastFrameT) / 1000)) : 1 / 60;
   lastFrameT = t;
 
   const isSide3D = activeCameraMode === 'side3d';
+  const currentPose = pose;
 
-  // Provide predicted pixel hint to bias detector near Kalman track
-  const predTable = kalman.getPredictedPosition(dtSec);
-  const predNormPt = predTable
-    ? isSide3D
-      ? projectTable3D(pose, { x: predTable.x, y: predTable.y, z: lastEstZ })
-      : tableToPixel(pose.HInv, predTable)
-    : null;
+  const projectFn = (pt: { x: number; y: number; z: number }): Point2D =>
+    isSide3D
+      ? projectTable3D(currentPose, pt)
+      : tableToPixel(currentPose.HInv, { x: pt.x, y: pt.y });
 
-  const candidate = detector.detect(
+  const predNormPt = tracker.getPredictedPixel(projectFn, dtSec);
+
+  // 1. Multi-candidate foreground+motion detection with ring contrast & ball size caps
+  const candidates = detector.detectCandidates(
     rgba,
     roiMask,
     {
       ballColor: calibration.ballColor,
       threshold: calibration.threshold,
+      expectedBallDiamPx,
     },
     predNormPt,
+    6,
   );
 
-  let measTablePt = null;
-  let measuredZCm: number | undefined;
-  let vyImg: number | undefined;
-  let groundAtBounce: { x: number; y: number } | null = null;
-
-  if (candidate) {
-    const normPt = { x: candidate.x, y: candidate.y };
-    if (prevPy !== null) {
-      vyImg = (candidate.y - prevPy) / dtSec;
+  // 2. Association-gated candidate selection (rejects far-away distractors)
+  const isValidAirspace = (pt: Point2D): boolean => {
+    if (isSide3D) {
+      const xz = solveXZAtDepthY(currentPose, pt, trackedDepthY);
+      return (
+        Number.isFinite(xz.x) &&
+        Number.isFinite(xz.z) &&
+        xz.x >= -85 &&
+        xz.x <= TABLE_LENGTH_CM + 85 &&
+        xz.z >= -4 &&
+        xz.z <= 125
+      );
     }
-    prevPy = candidate.y;
+    const xy = pixelToTable(currentPose.H, pt);
+    return (
+      Number.isFinite(xy.x) &&
+      Number.isFinite(xy.y) &&
+      xy.x >= -85 &&
+      xy.x <= TABLE_LENGTH_CM + 85 &&
+      xy.y >= -55 &&
+      xy.y <= TABLE_WIDTH_CM + 55
+    );
+  };
+
+  const matched = tracker.pickBestCandidate(candidates, projectFn, dtSec, isValidAirspace);
+
+  // 3. Solve 3D measurement for the matched candidate
+  let meas: Measurement3D | null = null;
+
+  if (matched) {
+    const normPt = { x: matched.x, y: matched.y };
+    const vyImg = prevMatchedPy !== null ? (matched.y - prevMatchedPy) / dtSec : undefined;
+    prevMatchedPy = matched.y;
 
     if (isSide3D) {
-      // Exact ground-plane point assuming ball rests on table (Z = BALL_RADIUS_CM)
-      const groundPt = solveXYAtHeightZ(pose, normPt, BALL_RADIUS_CM);
+      let groundPt: Point2D | null = null;
+      const solvedGround = solveXYAtHeightZ(currentPose, normPt, BALL_RADIUS_CM);
       if (
-        Number.isFinite(groundPt.x) &&
-        Number.isFinite(groundPt.y) &&
-        groundPt.x >= -25 &&
-        groundPt.x <= TABLE_LENGTH_CM + 25 &&
-        groundPt.y >= -15 &&
-        groundPt.y <= TABLE_WIDTH_CM + 15
+        Number.isFinite(solvedGround.x) &&
+        Number.isFinite(solvedGround.y) &&
+        solvedGround.x >= -25 &&
+        solvedGround.x <= TABLE_LENGTH_CM + 25 &&
+        solvedGround.y >= -15 &&
+        solvedGround.y <= TABLE_WIDTH_CM + 15
       ) {
-        groundAtBounce = groundPt;
-        // Blend depth gently when ball passes near table height
-        const estAtCurrentY = solveXZAtDepthY(pose, normPt, trackedDepthY);
+        groundPt = solvedGround;
+        const estAtCurrentY = solveXZAtDepthY(currentPose, normPt, trackedDepthY);
         if (Number.isFinite(estAtCurrentY.z) && estAtCurrentY.z < 18) {
-          trackedDepthY = trackedDepthY * 0.72 + groundPt.y * 0.28;
-          trackedDepthY = Math.max(-15, Math.min(168, trackedDepthY));
+          trackedDepthY = Math.max(-15, Math.min(168, trackedDepthY * 0.72 + solvedGround.y * 0.28));
         }
       }
 
-      const xz = solveXZAtDepthY(pose, normPt, trackedDepthY);
+      const xz = solveXZAtDepthY(currentPose, normPt, trackedDepthY);
       if (Number.isFinite(xz.x) && Number.isFinite(xz.z)) {
-        measTablePt = { x: xz.x, y: trackedDepthY };
-        measuredZCm = Math.max(BALL_RADIUS_CM, Math.min(75, xz.z));
+        meas = {
+          x: xz.x,
+          y: trackedDepthY,
+          z: Math.max(BALL_RADIUS_CM, Math.min(75, xz.z)),
+          px: matched.x,
+          py: matched.y,
+          groundPt,
+          vyImg,
+        };
       } else {
-        measTablePt = pixelToTable(pose.H, normPt);
+        const xy = pixelToTable(currentPose.H, normPt);
+        meas = {
+          x: xy.x,
+          y: xy.y,
+          z: BALL_RADIUS_CM + 10,
+          px: matched.x,
+          py: matched.y,
+          groundPt,
+          vyImg,
+        };
       }
     } else {
-      measTablePt = pixelToTable(pose.H, normPt);
-    }
-  } else {
-    prevPy = null;
-  }
-
-  const kOut = kalman.step(measTablePt, dtSec);
-
-  let sample: BallSample | null = null;
-  let bounce = null;
-
-  if (kOut.active) {
-    const speedKmh = velocityToKmh(kOut.vx, kOut.vy);
-    const bounceResult = bounceDetector.update({
-      t,
-      tableX: kOut.x,
-      tableY: kOut.y,
-      vx: kOut.vx,
-      vy: kOut.vy,
-      speedKmh,
-      vyImg,
-      measuredZCm,
-      isSideView: isSide3D,
-    });
-
-    bounce = bounceResult.bounce;
-    lastEstZ = bounceResult.estZ;
-
-    // On side-view bounce, snap exact landing coordinates to the Z = BALL_RADIUS_CM ground plane
-    if (bounce && isSide3D && groundAtBounce) {
-      const cls = classifyTablePoint(groundAtBounce.x, groundAtBounce.y);
-      trackedDepthY = Math.max(-15, Math.min(168, groundAtBounce.y));
-      bounce = {
-        ...bounce,
-        tableX: groundAtBounce.x,
-        tableY: groundAtBounce.y,
-        inBounds: cls.inBounds,
-        side: cls.side,
+      const xy = pixelToTable(currentPose.H, normPt);
+      meas = {
+        x: xy.x,
+        y: xy.y,
+        z: BALL_RADIUS_CM + 12,
+        px: matched.x,
+        py: matched.y,
+        vyImg,
       };
     }
+  } else {
+    prevMatchedPy = null;
+  }
 
-    const projPx = isSide3D
-      ? projectTable3D(pose, { x: kOut.x, y: kOut.y, z: lastEstZ })
-      : tableToPixel(pose.HInv, { x: kOut.x, y: kOut.y });
+  // 4. Update 3D ballistic physics tracker (only emits confirmed tracks!)
+  const result = tracker.update(meas, dtSec, t, isSide3D);
 
-    const px = candidate ? candidate.x : Number.isFinite(projPx.x) ? projPx.x : 0.5;
-    const py = candidate ? candidate.y : Number.isFinite(projPx.y) ? projPx.y : 0.5;
+  if (result.bounce && isSide3D) {
+    trackedDepthY = Math.max(-15, Math.min(168, result.bounce.tableY));
+  }
 
-    sample = {
-      t,
-      px,
-      py,
-      tableX: kOut.x,
-      tableY: kOut.y,
-      estZ: lastEstZ,
-      vx: kOut.vx,
-      vy: kOut.vy,
-      speedKmh,
-      confidence: kOut.confidence,
-      isPredicted: kOut.isPredicted,
-    };
+  if (result.sample && !matched) {
+    const proj = projectFn({
+      x: result.sample.tableX,
+      y: result.sample.tableY,
+      z: result.sample.estZ,
+    });
+    if (Number.isFinite(proj.x) && Number.isFinite(proj.y)) {
+      result.sample.px = proj.x;
+      result.sample.py = proj.y;
+    }
   }
 
   // Rolling FPS computation
@@ -236,9 +263,10 @@ function processRgba(
   post({
     type: 'TELEMETRY',
     t,
-    sample,
-    bounce,
-    candidate,
+    sample: result.sample,
+    bounce: result.bounce,
+    // Only surface reticle when track is confirmed or actively matched
+    candidate: result.confirmed ? matched : null,
     procMs: Number((now - procStart).toFixed(2)),
     fps: measuredFps,
   });
@@ -255,11 +283,9 @@ self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
 
     case 'RESET':
       detector.reset();
-      kalman.reset();
-      bounceDetector.reset();
+      tracker.reset();
       lastFrameT = -1;
-      prevPy = null;
-      lastEstZ = BALL_RADIUS_CM;
+      prevMatchedPy = null;
       trackedDepthY = CENTER_Y_CM;
       return;
 

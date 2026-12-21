@@ -41,8 +41,14 @@ const CAMERA_PRESETS: Record<
   pov: { pos: [2.95, 1.48, 0.05], target: [-0.25, 0.82, 0] },
 };
 
-const MAX_TRAIL_POINTS = 260;
-const MAX_BOUNCE_RINGS = 16;
+const LIVE_MAX_TRAIL_POINTS = 32;
+const LIVE_TRAIL_WINDOW_MS = 750;
+const LIVE_IDLE_HIDE_MS = 1200;
+const EXTERNAL_MAX_TRAIL_POINTS = 90;
+const MAX_SEGMENTS = EXTERNAL_MAX_TRAIL_POINTS;
+const LIVE_MAX_BOUNCE_RINGS = 6;
+const LIVE_BOUNCE_FADE_MS = 6000;
+const MAX_BOUNCE_RINGS = 12;
 
 function speedToColor(speedKmh: number, isPredicted: boolean): THREE.Color {
   if (isPredicted) return new THREE.Color('#a78bfa'); // violet for Kalman predicted
@@ -305,31 +311,38 @@ export function TableScene({
     ballShadow.visible = false;
     scene.add(ballShadow);
 
-    // === Dynamic Speed-Colored Trajectory Line ===
-    const trailPositions = new Float32Array(MAX_TRAIL_POINTS * 3);
-    const trailColors = new Float32Array(MAX_TRAIL_POINTS * 3);
+    // === Clean Segmented Speed-Colored Trajectory Line (breaks on gaps/jumps — no spiderweb!) ===
+    const trailPositions = new Float32Array(MAX_SEGMENTS * 2 * 3);
+    const trailColors = new Float32Array(MAX_SEGMENTS * 2 * 3);
     const trailGeo = new THREE.BufferGeometry();
     trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
     trailGeo.setAttribute('color', new THREE.BufferAttribute(trailColors, 3));
     trailGeo.setDrawRange(0, 0);
 
-    const trailLine = new THREE.Line(
+    const trailLine = new THREE.LineSegments(
       trailGeo,
       new THREE.LineBasicMaterial({
         vertexColors: true,
         transparent: true,
-        opacity: 0.95,
+        opacity: 0.92,
       }),
     );
     scene.add(trailLine);
 
-    // Trail node markers (instanced spheres for crisp volumetric feel)
-    const nodeGeo = new THREE.SphereGeometry(0.011, 10, 10);
-    const nodeMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
-    const trailNodes = new THREE.InstancedMesh(nodeGeo, nodeMat, MAX_TRAIL_POINTS);
-    trailNodes.count = 0;
-    trailNodes.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    scene.add(trailNodes);
+    // Subtle vertical drop-line connecting current ball to its table-surface shadow for clear 3D height
+    const dropPositions = new Float32Array(6);
+    const dropGeo = new THREE.BufferGeometry();
+    dropGeo.setAttribute('position', new THREE.BufferAttribute(dropPositions, 3));
+    const dropLine = new THREE.Line(
+      dropGeo,
+      new THREE.LineBasicMaterial({
+        color: '#38bdf8',
+        transparent: true,
+        opacity: 0.45,
+      }),
+    );
+    dropLine.visible = false;
+    scene.add(dropLine);
 
     // === Bounce Rings Pool ===
     const ringGeo = new THREE.RingGeometry(0.025, 0.044, 32);
@@ -367,7 +380,6 @@ export function TableScene({
       bouncePool.push({ ring, ringMat, dot, dotMat });
     }
 
-    const dummy = new THREE.Object3D();
     let rafId = 0;
 
     const renderLoop = () => {
@@ -406,64 +418,94 @@ export function TableScene({
             : activeSamples.length - 1;
       }
 
-      // Draw trajectory up to headIdx (clamped to last MAX_TRAIL_POINTS)
-      if (activeSamples.length > 0 && headIdx >= 0) {
-        const startIdx = Math.max(0, headIdx - MAX_TRAIL_POINTS + 1);
-        const count = headIdx - startIdx + 1;
+      // Draw clean, gap-broken trajectory (short trailing 0.75s in live mode, auto-hidden when idle)
+      const nowMs = performance.now();
+      const headSample =
+        activeSamples.length > 0 && headIdx >= 0 ? activeSamples[headIdx] : null;
+      const liveIdleFade =
+        p.mode === 'live' && headSample
+          ? nowMs - headSample.t > LIVE_IDLE_HIDE_MS
+            ? 0
+            : Math.max(0, Math.min(1, 1 - Math.max(0, nowMs - headSample.t - 650) / 550))
+          : 1;
+
+      if (headSample && liveIdleFade > 0.02) {
+        const maxPts = p.mode === 'live' ? LIVE_MAX_TRAIL_POINTS : EXTERNAL_MAX_TRAIL_POINTS;
+        const rawStart = Math.max(0, headIdx - maxPts + 1);
+        const minTrailT = p.mode === 'live' ? headSample.t - LIVE_TRAIL_WINDOW_MS : -Infinity;
+
         const posAttr = trailGeo.getAttribute('position') as THREE.BufferAttribute;
         const colAttr = trailGeo.getAttribute('color') as THREE.BufferAttribute;
+        let segCount = 0;
 
-        for (let i = 0; i < count; i++) {
-          const s = activeSamples[startIdx + i];
-          const w = tableCmToThreeMeters(s.tableX, s.tableY, s.estZ);
-          posAttr.setXYZ(i, w.x, w.y, w.z);
+        for (let i = rawStart; i < headIdx && segCount < MAX_SEGMENTS; i++) {
+          const s0 = activeSamples[i];
+          const s1 = activeSamples[i + 1];
+          if (s0.t < minTrailT) continue;
 
-          const col = speedToColor(s.speedKmh, s.isPredicted);
-          const fade = 0.28 + 0.72 * ((i + 1) / count);
-          colAttr.setXYZ(i, col.r * fade, col.g * fade, col.b * fade);
+          // Break segment cleanly on time gap > 120ms or jump > 65cm (no crisscross clutter!)
+          const dtGap = s1.t - s0.t;
+          const distGap = Math.hypot(s1.tableX - s0.tableX, s1.tableY - s0.tableY);
+          if (dtGap <= 0 || dtGap > 120 || distGap > 65) continue;
 
-          // Sample nodes every 2nd point for clean spacing
-          dummy.position.set(w.x, w.y, w.z);
-          const sc = (i % 2 === 0 ? 0.85 : 0.45) * fade;
-          dummy.scale.setScalar(sc);
-          dummy.updateMatrix();
-          trailNodes.setMatrixAt(i, dummy.matrix);
-          trailNodes.setColorAt(i, col);
+          const w0 = tableCmToThreeMeters(s0.tableX, s0.tableY, s0.estZ);
+          const w1 = tableCmToThreeMeters(s1.tableX, s1.tableY, s1.estZ);
+          const vBase = segCount * 2;
+
+          posAttr.setXYZ(vBase, w0.x, w0.y, w0.z);
+          posAttr.setXYZ(vBase + 1, w1.x, w1.y, w1.z);
+
+          const c0 = speedToColor(s0.speedKmh, s0.isPredicted);
+          const c1 = speedToColor(s1.speedKmh, s1.isPredicted);
+          const f0 = ((i - rawStart + 1) / (headIdx - rawStart + 1)) * liveIdleFade;
+          const f1 = ((i - rawStart + 2) / (headIdx - rawStart + 1)) * liveIdleFade;
+
+          colAttr.setXYZ(vBase, c0.r * f0, c0.g * f0, c0.b * f0);
+          colAttr.setXYZ(vBase + 1, c1.r * f1, c1.g * f1, c1.b * f1);
+          segCount++;
         }
 
         posAttr.needsUpdate = true;
         colAttr.needsUpdate = true;
-        trailGeo.setDrawRange(0, count);
-        trailNodes.count = count;
-        trailNodes.instanceMatrix.needsUpdate = true;
-        if (trailNodes.instanceColor) trailNodes.instanceColor.needsUpdate = true;
+        trailGeo.setDrawRange(0, segCount * 2);
 
-        // Current ball position + ground shadow
-        const head = activeSamples[headIdx];
-        const hw = tableCmToThreeMeters(head.tableX, head.tableY, head.estZ);
+        // Current ball position + ground shadow + vertical height drop-line
+        const hw = tableCmToThreeMeters(headSample.tableX, headSample.tableY, headSample.estZ);
         ballMesh.position.set(hw.x, hw.y, hw.z);
         ballMesh.visible = true;
         const mat = ballMesh.material as THREE.MeshStandardMaterial;
-        mat.emissive.set(head.isPredicted ? '#a78bfa' : '#38bdf8');
+        mat.emissive.set(headSample.isPredicted ? '#a78bfa' : '#38bdf8');
+        mat.transparent = liveIdleFade < 0.99;
+        mat.opacity = liveIdleFade;
 
         ballShadow.position.set(hw.x, TABLE_HEIGHT_M + 0.002, hw.z);
-        const shadowScale = Math.max(0.55, 1.2 - head.estZ / 60);
+        const shadowScale = Math.max(0.55, 1.2 - headSample.estZ / 60);
         ballShadow.scale.setScalar(shadowScale);
+        (ballShadow.material as THREE.MeshBasicMaterial).opacity = 0.42 * liveIdleFade;
         ballShadow.visible = true;
+
+        const dAttr = dropGeo.getAttribute('position') as THREE.BufferAttribute;
+        dAttr.setXYZ(0, hw.x, TABLE_HEIGHT_M + 0.002, hw.z);
+        dAttr.setXYZ(1, hw.x, hw.y, hw.z);
+        dAttr.needsUpdate = true;
+        (dropLine.material as THREE.LineBasicMaterial).opacity = 0.42 * liveIdleFade;
+        dropLine.visible = true;
       } else {
         trailGeo.setDrawRange(0, 0);
-        trailNodes.count = 0;
         ballMesh.visible = false;
         ballShadow.visible = false;
+        dropLine.visible = false;
       }
 
-      // Draw pulsing bounce rings for most recent MAX_BOUNCE_RINGS bounces
-      const headT =
-        activeSamples.length > 0 && headIdx >= 0 ? activeSamples[headIdx].t : Infinity;
+      // Draw pulsing bounce rings (capped at 6 & auto-fading after 6s in live mode)
+      const headT = headSample ? headSample.t : Infinity;
+      const bounceLimit = p.mode === 'live' ? LIVE_MAX_BOUNCE_RINGS : MAX_BOUNCE_RINGS;
       const visibleBounces = activeBounces
-        .filter((b) => p.mode === 'live' || b.t <= headT + 20)
-        .slice(-MAX_BOUNCE_RINGS);
-      const pulsePhase = (performance.now() % 1400) / 1400;
+        .filter((b) =>
+          p.mode === 'live' ? nowMs - b.t < LIVE_BOUNCE_FADE_MS : b.t <= headT + 20,
+        )
+        .slice(-bounceLimit);
+      const pulsePhase = (nowMs % 1400) / 1400;
 
       for (let i = 0; i < MAX_BOUNCE_RINGS; i++) {
         const slot = bouncePool[i];
@@ -476,22 +518,26 @@ export function TableScene({
         const bw = tableCmToThreeMeters(b.tableX, b.tableY, 0);
         const colorHex = b.inBounds ? '#10b981' : '#f43f5e';
         const isLatest = i === visibleBounces.length - 1;
+        const ageFade =
+          p.mode === 'live'
+            ? Math.max(0, 1 - (nowMs - b.t) / LIVE_BOUNCE_FADE_MS)
+            : 1;
 
         slot.dot.visible = true;
         slot.dot.position.set(bw.x, TABLE_HEIGHT_M + 0.0025, bw.z);
         slot.dotMat.color.set(colorHex);
-        slot.dotMat.opacity = isLatest ? 0.95 : 0.6;
+        slot.dotMat.opacity = (isLatest ? 0.95 : 0.55) * ageFade;
 
         slot.ring.visible = true;
         slot.ring.position.set(bw.x, TABLE_HEIGHT_M + 0.003, bw.z);
         slot.ringMat.color.set(colorHex);
         if (isLatest) {
-          const s = 1 + pulsePhase * 2.2;
+          const s = 1 + pulsePhase * 2.0;
           slot.ring.scale.setScalar(s);
-          slot.ringMat.opacity = (1 - pulsePhase) * 0.9;
+          slot.ringMat.opacity = (1 - pulsePhase) * 0.85 * ageFade;
         } else {
           slot.ring.scale.setScalar(1.0);
-          slot.ringMat.opacity = 0.35;
+          slot.ringMat.opacity = 0.32 * ageFade;
         }
       }
 

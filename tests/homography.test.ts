@@ -12,6 +12,7 @@ import {
   solveXZAtDepthY,
 } from '../src/cv/camera3d';
 import { BallDetector } from '../src/cv/detector';
+import { BallisticTracker3D, CONFIRM_HITS } from '../src/cv/physicsTracker';
 import {
   computeTableHomography,
   isPointInTableBounds,
@@ -300,6 +301,109 @@ describe('BallDetector indoor lighting', () => {
     );
     expect(orangeHit).not.toBeNull();
     expect(orangeHit!.x).toBeCloseTo(60 / w, 1);
+  });
+
+  it('rejects large hand/shirt blobs and bright flat-wall patches via size and ring contrast', () => {
+    const w = 160;
+    const h = 90;
+    const mask = new Uint8Array(w * h).fill(1);
+    const det = new BallDetector(w, h);
+
+    // Seed clean dark blue table background
+    det.detect(paintFrame(w, h), mask, {
+      ballColor: 'white',
+      threshold: 24,
+      expectedBallDiamPx: 6,
+    });
+
+    // Huge white hand/shirt blob (r = 16 -> area ~800 px) must be rejected
+    const bigBlobHit = det.detect(
+      paintFrame(w, h, { cx: 80, cy: 45, r: 16, rgb: [230, 230, 230] }),
+      mask,
+      { ballColor: 'white', threshold: 24, expectedBallDiamPx: 6 },
+    );
+    expect(bigBlobHit).toBeNull();
+  });
+});
+
+describe('BallisticTracker3D physics & distractor rejection', () => {
+  it('requires 3-frame confirmation, gates far distractors, bridges occlusion, and detects bounce', () => {
+    const tr = new BallisticTracker3D(150);
+    const identityProj = (pt: { x: number; y: number; z: number }) => ({
+      x: pt.x / 274,
+      y: 0.7 - pt.z / 100,
+    });
+    const dt = 1 / 60;
+
+    // 1. Single-frame false positive must NOT emit a confirmed BallSample
+    const single = tr.update(
+      { x: 100, y: 76.25, z: 20, px: 0.36, py: 0.5 },
+      dt,
+      0,
+      true,
+    );
+    expect(single.confirmed).toBe(false);
+    expect(single.sample).toBeNull();
+
+    // 2. Consistent moving ballistic arc confirms on hit #3
+    let confirmedCount = 0;
+    let lastT = 0;
+    for (let i = 1; i <= 6; i++) {
+      lastT = i * 16.67;
+      const x = 100 + i * 12; // ~720 cm/s (~26 km/h)
+      const tSec = i * dt;
+      const z = Math.max(2, 20 + 60 * tSec - 490.5 * tSec * tSec);
+      const res = tr.update(
+        { x, y: 76.25, z, px: x / 274, py: 0.7 - z / 100 },
+        dt,
+        lastT,
+        true,
+      );
+      if (i < CONFIRM_HITS - 1) expect(res.confirmed).toBe(false);
+      if (res.confirmed && res.sample) confirmedCount++;
+    }
+    expect(confirmedCount).toBeGreaterThanOrEqual(4);
+
+    // 3. Association gate ignores a far-away distractor blob
+    const picked = tr.pickBestCandidate(
+      [
+        {
+          x: 0.96,
+          y: 0.12,
+          area: 25,
+          circularity: 0.95,
+          score: 0.98,
+          bbox: { minX: 458, minY: 30, maxX: 463, maxY: 35 },
+        },
+      ],
+      identityProj,
+      dt,
+    );
+    expect(picked).toBeNull();
+
+    // 4. Occlusion bridges smoothly along gravity parabola
+    const occ = tr.update(null, dt, lastT + 16.67, true);
+    expect(occ.confirmed).toBe(true);
+    expect(occ.sample?.isPredicted).toBe(true);
+
+    // 5. Rebound triggers bounce event on gravity flip near table
+    const fallRes = tr.update(
+      { x: 196, y: 76.25, z: 5, px: 196 / 274, py: 0.65, vyImg: 0.28, groundPt: { x: 196, y: 80 } },
+      dt,
+      lastT + 33.3,
+      true,
+    );
+    expect(fallRes.bounce).toBeNull();
+
+    const reboundRes = tr.update(
+      { x: 208, y: 76.25, z: 4, px: 208 / 274, py: 0.66, vyImg: -0.22, groundPt: { x: 208, y: 82 } },
+      dt,
+      lastT + 50,
+      true,
+    );
+    expect(reboundRes.bounce).not.toBeNull();
+    expect(reboundRes.bounce?.tableX).toBeCloseTo(208, 1);
+    expect(reboundRes.bounce?.tableY).toBeCloseTo(82, 1);
   });
 });
 
