@@ -51,6 +51,22 @@ function buildPeerOptions(config?: PeerServerConfig): PeerOptions {
       iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun.cloudflare.com:3478' },
+        {
+          urls: 'turn:openrelay.metered.ca:80',
+          username: 'openrelayproject',
+          credential: 'openrelayproject',
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443',
+          username: 'openrelayproject',
+          credential: 'openrelayproject',
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+          username: 'openrelayproject',
+          credential: 'openrelayproject',
+        },
       ],
     },
   };
@@ -61,6 +77,10 @@ function buildPeerOptions(config?: PeerServerConfig): PeerOptions {
     if (typeof cfg.secure === 'boolean') opts.secure = cfg.secure;
   }
   return opts;
+}
+
+function getPeerConnection(conn: DataConnection | MediaConnection | null): RTCPeerConnection | undefined {
+  return (conn as unknown as { peerConnection?: RTCPeerConnection } | null)?.peerConnection;
 }
 
 export interface HostCallbacks {
@@ -79,7 +99,10 @@ export class DashboardPeerHost {
   private peer: Peer | null = null;
   private dataConn: DataConnection | null = null;
   private mediaConn: MediaConnection | null = null;
+  private hasActiveStream = false;
   private pingTimer: number | null = null;
+  private streamWatchdogTimer: number | null = null;
+  private streamRetryCount = 0;
   private destroyed = false;
   private readonly cb: HostCallbacks;
 
@@ -91,7 +114,7 @@ export class DashboardPeerHost {
 
   private init(): void {
     if (this.destroyed) return;
-    this.cb.onStateChange('connecting');
+    this.cb.onStateChange('connecting', `Registering room ${this.roomCode}...`);
 
     try {
       this.peer = new Peer(this.roomCode, buildPeerOptions());
@@ -107,7 +130,7 @@ export class DashboardPeerHost {
 
     this.peer.on('connection', (conn) => {
       if (this.destroyed) return;
-      if (this.dataConn && this.dataConn.open) {
+      if (this.dataConn && this.dataConn !== conn && this.dataConn.open) {
         this.dataConn.close();
       }
       this.dataConn = conn;
@@ -116,7 +139,7 @@ export class DashboardPeerHost {
 
     this.peer.on('call', (call) => {
       if (this.destroyed) return;
-      if (this.mediaConn) {
+      if (this.mediaConn && this.mediaConn !== call) {
         this.mediaConn.close();
       }
       this.mediaConn = call;
@@ -124,20 +147,56 @@ export class DashboardPeerHost {
 
       call.on('stream', (remoteStream) => {
         if (this.destroyed) return;
+        this.hasActiveStream = true;
+        this.clearStreamWatchdog();
         this.cb.onRemoteStream(remoteStream);
-        this.cb.onStateChange('connected', 'Live camera stream connected');
+        this.cb.onStateChange('connected', 'Streaming live');
       });
 
       call.on('close', () => {
-        if (this.destroyed) return;
+        if (this.destroyed || this.mediaConn !== call) return;
+        this.hasActiveStream = false;
         this.cb.onRemoteStream(null);
-        this.cb.onStateChange('waiting', 'Camera stream closed');
+        if (this.dataConn?.open) {
+          this.cb.onStateChange('connected', 'Paired — waiting for video...');
+          this.startStreamWatchdog();
+        } else {
+          this.cb.onStateChange('waiting', 'Camera stream closed');
+        }
       });
 
       call.on('error', (err) => {
         if (this.destroyed) return;
-        this.cb.onStateChange('error', err.message);
+        if (this.dataConn?.open) {
+          this.cb.onStateChange('connected', `Video issue: ${err.message}`);
+          this.startStreamWatchdog();
+        } else {
+          this.cb.onStateChange('error', err.message);
+        }
       });
+
+      // Monitor ICE state for actionable network feedback
+      window.setTimeout(() => {
+        const pc = getPeerConnection(call);
+        if (!pc) return;
+        pc.addEventListener('iceconnectionstatechange', () => {
+          if (this.destroyed || this.mediaConn !== call) return;
+          if (pc.iceConnectionState === 'failed') {
+            this.cb.onStateChange(
+              'reconnecting',
+              'NAT/Firewall blocked — connect both to same Wi-Fi',
+            );
+            this.sendCommand({ type: 'request-stream' });
+          } else if (
+            pc.iceConnectionState === 'connected' ||
+            pc.iceConnectionState === 'completed'
+          ) {
+            if (this.hasActiveStream) {
+              this.cb.onStateChange('connected', 'Streaming live');
+            }
+          }
+        });
+      }, 200);
     });
 
     this.peer.on('disconnected', () => {
@@ -156,9 +215,9 @@ export class DashboardPeerHost {
       if (errType === 'unavailable-id') {
         this.cb.onStateChange(
           'error',
-          `Room ID ${this.roomCode} is already in use. Regenerate a new room code.`,
+          `Room ID ${this.roomCode} is already in use. Tap Reconnect or regenerate code.`,
         );
-      } else {
+      } else if (!this.dataConn?.open) {
         this.cb.onStateChange('error', err.message || 'WebRTC connection error');
       }
     });
@@ -166,9 +225,15 @@ export class DashboardPeerHost {
 
   private attachDataHandlers(conn: DataConnection): void {
     conn.on('open', () => {
-      if (this.destroyed) return;
+      if (this.destroyed || this.dataConn !== conn) return;
       this.startPingLoop();
-      this.cb.onStateChange('connected', 'Paired with phone');
+      this.streamRetryCount = 0;
+      if (this.hasActiveStream) {
+        this.cb.onStateChange('connected', 'Streaming live');
+      } else {
+        this.cb.onStateChange('connected', 'Paired — starting video...');
+        this.startStreamWatchdog();
+      }
     });
 
     conn.on('data', (raw) => {
@@ -181,13 +246,67 @@ export class DashboardPeerHost {
       this.cb.onControlMessage(raw);
     });
 
+    conn.on('error', (err) => {
+      if (this.destroyed || this.dataConn !== conn) return;
+      if (!this.hasActiveStream) {
+        this.cb.onStateChange('reconnecting', err.message || 'Control channel interrupted');
+      }
+    });
+
     conn.on('close', () => {
+      if (this.dataConn !== conn) return;
       this.stopPingLoop();
+      this.clearStreamWatchdog();
       this.cb.onRttUpdate(null);
-      if (!this.destroyed) {
+      if (!this.destroyed && !this.hasActiveStream) {
         this.cb.onStateChange('waiting', 'Phone disconnected');
       }
     });
+
+    window.setTimeout(() => {
+      const pc = getPeerConnection(conn);
+      if (!pc) return;
+      pc.addEventListener('iceconnectionstatechange', () => {
+        if (this.destroyed || this.dataConn !== conn) return;
+        if (pc.iceConnectionState === 'failed') {
+          this.cb.onStateChange(
+            'reconnecting',
+            'NAT/Firewall blocked — connect both to same Wi-Fi',
+          );
+        }
+      });
+    }, 200);
+  }
+
+  private startStreamWatchdog(): void {
+    this.clearStreamWatchdog();
+    this.streamWatchdogTimer = window.setInterval(() => {
+      if (this.destroyed || this.hasActiveStream) {
+        this.clearStreamWatchdog();
+        return;
+      }
+      if (!this.dataConn?.open) {
+        this.clearStreamWatchdog();
+        return;
+      }
+      if (this.streamRetryCount >= 3) {
+        this.clearStreamWatchdog();
+        this.cb.onStateChange(
+          'connected',
+          'Paired — video blocked by NAT. Use same Wi-Fi.',
+        );
+        return;
+      }
+      this.streamRetryCount++;
+      this.sendCommand({ type: 'request-stream' });
+    }, 4000);
+  }
+
+  private clearStreamWatchdog(): void {
+    if (this.streamWatchdogTimer !== null) {
+      window.clearInterval(this.streamWatchdogTimer);
+      this.streamWatchdogTimer = null;
+    }
   }
 
   private startPingLoop(): void {
@@ -208,13 +327,33 @@ export class DashboardPeerHost {
 
   sendCommand(msg: ControlMessage): boolean {
     if (!this.dataConn || !this.dataConn.open) return false;
-    this.dataConn.send(msg);
-    return true;
+    try {
+      this.dataConn.send(msg);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  reconnect(): void {
+    if (this.destroyed) return;
+    this.stopPingLoop();
+    this.clearStreamWatchdog();
+    this.hasActiveStream = false;
+    this.mediaConn?.close();
+    this.dataConn?.close();
+    this.peer?.destroy();
+    this.mediaConn = null;
+    this.dataConn = null;
+    this.peer = null;
+    this.cb.onRemoteStream(null);
+    this.init();
   }
 
   destroy(): void {
     this.destroyed = true;
     this.stopPingLoop();
+    this.clearStreamWatchdog();
     this.mediaConn?.close();
     this.dataConn?.close();
     this.peer?.destroy();
@@ -230,8 +369,9 @@ export interface SenderCallbacks {
 }
 
 /**
- * Mobile phone sender that connects to a DashboardPeerHost roomCode (ppv3d-XXXX),
- * pushes the local MediaStream, and exchanges control messages.
+ * Mobile phone sender that connects to a DashboardPeerHost roomCode (ppv3d-XXXX).
+ * Opens DataChannel FIRST, then calls with MediaStream once DataChannel is open
+ * to avoid simultaneous PeerJS broker signaling races.
  */
 export class CameraPeerSender {
   readonly roomCode: string;
@@ -268,57 +408,156 @@ export class CameraPeerSender {
     this.peer.on('open', () => {
       if (this.destroyed || !this.peer) return;
       this.reconnectAttempt = 0;
+      this.cb.onStateChange('connecting', `Signaling ready — pairing with ${this.roomCode}...`);
 
-      // DataChannel for control commands
-      const conn = this.peer.connect(this.roomCode, { reliable: true });
+      // 1. Open DataChannel FIRST
+      const conn = this.peer.connect(this.roomCode, {
+        reliable: true,
+        serialization: 'json',
+      });
       this.dataConn = conn;
 
       conn.on('open', () => {
-        if (this.destroyed) return;
-        this.cb.onStateChange('connected', 'Streaming to Dashboard');
+        if (this.destroyed || this.dataConn !== conn) return;
+        this.cb.onStateChange('connected', 'Paired — starting video...');
+        // 2. Initiate media call AFTER DataChannel is open
+        this.startMediaCall();
       });
 
       conn.on('data', (raw) => {
         if (!isControlMessage(raw)) return;
         if (raw.type === 'ping') {
-          conn.send({ type: 'pong', sentAt: raw.sentAt } satisfies ControlMessage);
+          try {
+            conn.send({ type: 'pong', sentAt: raw.sentAt } satisfies ControlMessage);
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (raw.type === 'request-stream') {
+          this.startMediaCall();
           return;
         }
         this.cb.onControlMessage(raw);
       });
 
+      conn.on('error', (err) => {
+        if (this.destroyed || this.dataConn !== conn) return;
+        this.scheduleReconnect(err.message || 'Control channel error');
+      });
+
       conn.on('close', () => {
-        if (!this.destroyed) this.scheduleReconnect('Dashboard disconnected');
+        if (!this.destroyed && this.dataConn === conn) {
+          this.scheduleReconnect('Dashboard disconnected');
+        }
       });
 
-      // MediaChannel carrying overhead camera stream
-      const call = this.peer.call(this.roomCode, this.stream);
-      this.mediaConn = call;
+      window.setTimeout(() => {
+        const pc = getPeerConnection(conn);
+        if (!pc) return;
+        pc.addEventListener('iceconnectionstatechange', () => {
+          if (this.destroyed || this.dataConn !== conn) return;
+          if (pc.iceConnectionState === 'failed') {
+            this.cb.onStateChange(
+              'reconnecting',
+              'NAT/Firewall blocked — connect both to same Wi-Fi',
+            );
+          }
+        });
+      }, 200);
+    });
 
-      call.on('close', () => {
-        if (!this.destroyed) this.scheduleReconnect('Stream ended by dashboard');
-      });
-
-      call.on('error', (err) => {
-        if (!this.destroyed) this.scheduleReconnect(err.message);
-      });
+    this.peer.on('disconnected', () => {
+      if (this.destroyed) return;
+      this.cb.onStateChange('reconnecting', 'Signaling disconnected, retrying...');
+      window.setTimeout(() => {
+        if (!this.destroyed && this.peer && !this.peer.destroyed && this.peer.disconnected) {
+          this.peer.reconnect();
+        }
+      }, 1500);
     });
 
     this.peer.on('error', (err) => {
       if (this.destroyed) return;
       const errType = (err as { type?: string }).type ?? '';
       if (errType === 'peer-unavailable') {
-        this.scheduleReconnect(`Room ${this.roomCode} not found yet. Retrying...`);
+        this.scheduleReconnect(`Room ${this.roomCode} not open on tablet yet. Retrying...`);
       } else {
         this.scheduleReconnect(err.message || 'Connection error');
       }
     });
   }
 
+  private startMediaCall(): void {
+    if (this.destroyed || !this.peer || this.peer.destroyed || !this.peer.open) return;
+
+    if (this.mediaConn) {
+      try {
+        this.mediaConn.close();
+      } catch {
+        // ignore
+      }
+      this.mediaConn = null;
+    }
+
+    try {
+      const call = this.peer.call(this.roomCode, this.stream);
+      this.mediaConn = call;
+
+      call.on('close', () => {
+        if (this.destroyed || this.mediaConn !== call) return;
+        // Keep DataChannel alive and retry only the media stream
+        if (this.dataConn?.open) {
+          this.cb.onStateChange('connected', 'Video paused — re-calling tablet...');
+          window.setTimeout(() => {
+            if (!this.destroyed && this.dataConn?.open && !this.mediaConn) {
+              this.startMediaCall();
+            }
+          }, 1500);
+        }
+      });
+
+      call.on('error', (err) => {
+        if (this.destroyed || this.mediaConn !== call) return;
+        if (this.dataConn?.open) {
+          this.cb.onStateChange('connected', `Video retrying: ${err.message}`);
+        } else {
+          this.scheduleReconnect(err.message);
+        }
+      });
+
+      window.setTimeout(() => {
+        const pc = getPeerConnection(call);
+        if (!pc) return;
+        pc.addEventListener('iceconnectionstatechange', () => {
+          if (this.destroyed || this.mediaConn !== call) return;
+          if (
+            pc.iceConnectionState === 'connected' ||
+            pc.iceConnectionState === 'completed'
+          ) {
+            this.cb.onStateChange('connected', 'Streaming live');
+          } else if (pc.iceConnectionState === 'failed') {
+            this.cb.onStateChange(
+              'reconnecting',
+              'NAT/Firewall blocked — connect both to same Wi-Fi',
+            );
+          }
+        });
+      }, 200);
+    } catch (err) {
+      if (this.dataConn?.open) {
+        this.cb.onStateChange(
+          'connected',
+          err instanceof Error ? `Video call failed: ${err.message}` : 'Video call failed',
+        );
+      }
+    }
+  }
+
   private scheduleReconnect(reason: string): void {
     if (this.destroyed || this.reconnectTimer !== null) return;
     this.reconnectAttempt++;
-    const delayMs = Math.min(8000, 1000 * Math.pow(1.6, this.reconnectAttempt - 1));
+    const delayMs = Math.min(5000, 1500 * Math.pow(1.4, this.reconnectAttempt - 1));
     this.cb.onStateChange('reconnecting', reason);
 
     this.reconnectTimer = window.setTimeout(() => {
@@ -331,23 +570,28 @@ export class CameraPeerSender {
   replaceStream(nextStream: MediaStream): void {
     this.stream = nextStream;
     const videoTrack = nextStream.getVideoTracks()[0];
-    const pc = (this.mediaConn as unknown as { peerConnection?: RTCPeerConnection })?.peerConnection;
+    const pc = getPeerConnection(this.mediaConn);
     if (pc && videoTrack) {
       const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
       if (sender) {
-        void sender.replaceTrack(videoTrack);
+        void sender.replaceTrack(videoTrack).catch(() => {
+          if (this.dataConn?.open) this.startMediaCall();
+        });
         return;
       }
     }
-    if (this.peer && !this.peer.destroyed && this.peer.open) {
-      this.mediaConn?.close();
-      this.mediaConn = this.peer.call(this.roomCode, nextStream);
+    if (this.dataConn?.open) {
+      this.startMediaCall();
     }
   }
 
   sendStatus(msg: ControlMessage): void {
     if (this.dataConn && this.dataConn.open) {
-      this.dataConn.send(msg);
+      try {
+        this.dataConn.send(msg);
+      } catch {
+        // ignore transient send errors
+      }
     }
   }
 

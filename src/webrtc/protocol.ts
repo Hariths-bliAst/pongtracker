@@ -3,6 +3,14 @@ export type ControlMessage =
   | { type: 'pong'; sentAt: number }
   | { type: 'pause' }
   | { type: 'resume' }
+  | { type: 'request-stream' }
+  | {
+      type: 'hello';
+      width: number;
+      height: number;
+      fps: number;
+      rotation: number;
+    }
   | {
       type: 'camera-settings';
       fps: 30 | 60;
@@ -15,6 +23,16 @@ export type ControlMessage =
       width: number;
       height: number;
       fps: number;
+    }
+  | {
+      type: 'detection';
+      detected: boolean;
+      x?: number;
+      y?: number;
+      speedKmh?: number;
+      confidence?: number;
+      ballColor: 'white' | 'orange';
+      threshold: number;
     };
 
 export function isControlMessage(data: unknown): data is ControlMessage {
@@ -26,7 +44,15 @@ export function isControlMessage(data: unknown): data is ControlMessage {
       return typeof msg.sentAt === 'number';
     case 'pause':
     case 'resume':
+    case 'request-stream':
       return true;
+    case 'hello':
+      return (
+        typeof msg.width === 'number' &&
+        typeof msg.height === 'number' &&
+        typeof msg.fps === 'number' &&
+        typeof msg.rotation === 'number'
+      );
     case 'camera-settings':
       return (
         (msg.fps === 30 || msg.fps === 60) &&
@@ -38,6 +64,12 @@ export function isControlMessage(data: unknown): data is ControlMessage {
         typeof msg.width === 'number' &&
         typeof msg.height === 'number' &&
         typeof msg.fps === 'number'
+      );
+    case 'detection':
+      return (
+        typeof msg.detected === 'boolean' &&
+        (msg.ballColor === 'white' || msg.ballColor === 'orange') &&
+        typeof msg.threshold === 'number'
       );
     default:
       return false;

@@ -11,6 +11,7 @@ import {
   Pause,
   Play,
   QrCode,
+  RefreshCw,
   RotateCcw,
   Save,
   Sliders,
@@ -53,6 +54,7 @@ export function Dashboard() {
     roomCode,
     setRoomCode,
     connectionState,
+    connectionMessage,
     setConnectionState,
     rttMs,
     setRttMs,
@@ -100,7 +102,8 @@ export function Dashboard() {
   const [qrUrl, setQrUrl] = useState('');
   const [presetNameInput, setPresetNameInput] = useState('');
   const [simEnabled, setSimEnabled] = useState(false);
-  const [hasRemoteStream, setHasRemoteStream] = useState(false);
+  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const hasRemoteStream = Boolean(remoteStream);
   const [dragTarget, setDragTarget] = useState<{ kind: 'corner' | 'roi'; idx: number } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -191,13 +194,7 @@ export function Dashboard() {
     const host = new DashboardPeerHost(roomCode, {
       onStateChange: (state, message) => setConnectionState(state, message),
       onRemoteStream: (stream) => {
-        setHasRemoteStream(Boolean(stream));
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          if (stream) {
-            void videoRef.current.play().catch(() => undefined);
-          }
-        }
+        setRemoteStream(stream);
       },
       onControlMessage: (msg) => {
         if (msg.type === 'status') {
@@ -218,6 +215,39 @@ export function Dashboard() {
       hostRef.current = null;
     };
   }, [roomCode, setConnectionState, setRemoteStatus, setRttMs]);
+
+  // Bind remote MediaStream cleanly whenever it arrives
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (remoteStream) {
+      video.srcObject = remoteStream;
+      void video.play().catch(() => undefined);
+    } else {
+      video.srcObject = null;
+    }
+  }, [remoteStream]);
+
+  // Stream live CV detection feedback back to the phone (~8Hz)
+  useEffect(() => {
+    if (connectionState !== 'connected') return;
+    const id = window.setInterval(() => {
+      const state = useAppStore.getState();
+      const hit = state.liveCandidate;
+      const sample = state.liveSample;
+      hostRef.current?.sendCommand({
+        type: 'detection',
+        detected: Boolean(hit || (sample && !sample.isPredicted)),
+        x: hit?.x ?? sample?.px,
+        y: hit?.y ?? sample?.py,
+        speedKmh: sample?.speedKmh,
+        confidence: sample?.confidence ?? hit?.circularity,
+        ballColor: state.calibration.ballColor,
+        threshold: state.calibration.threshold,
+      });
+    }, 125);
+    return () => window.clearInterval(id);
+  }, [connectionState]);
 
   // 3. Remote Video Frame Ingest -> CV Worker + Frame Ring Buffer
   useEffect(() => {
@@ -582,10 +612,10 @@ export function Dashboard() {
             <QrCode className="w-3.5 h-3.5" />
             {roomCode}
           </button>
-          <div className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] font-semibold uppercase tracking-wider ${connColor}`}>
+          <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] font-semibold uppercase tracking-wider shrink-0 ${connColor}`}>
             <Wifi className="w-3 h-3" />
-            {connectionState}
-            {rttMs !== null && <span className="font-mono-tabular">• {rttMs}ms</span>}
+            <span>{connectionState}</span>
+            {rttMs !== null && <span className="hidden sm:inline font-mono-tabular">• {rttMs}ms</span>}
           </div>
         </div>
 
@@ -829,16 +859,38 @@ export function Dashboard() {
             </div>
 
             <div className="relative aspect-[16/9] max-h-[340px] w-full bg-slate-950 overflow-hidden">
-              {/* Remote WebRTC Video */}
+              {/* Remote WebRTC Video — kept mounted (opacity-0 when inactive) so mobile browsers never stall decoding */}
               <video
                 ref={videoRef}
                 muted
                 playsInline
                 autoPlay
-                className={`absolute inset-0 w-full h-full object-fill ${
-                  simEnabled || frozenSummary ? 'hidden' : hasRemoteStream ? 'block' : 'hidden'
+                className={`absolute inset-0 w-full h-full object-fill transition-opacity ${
+                  !simEnabled && !frozenSummary && hasRemoteStream
+                    ? 'opacity-100'
+                    : 'opacity-0 pointer-events-none'
                 }`}
               />
+
+              {/* Live Detection Status Pill on Tablet Feed */}
+              {(hasRemoteStream || simEnabled) && !frozenSummary && (
+                <div
+                  className={`absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] font-bold uppercase tracking-wider backdrop-blur pointer-events-none ${
+                    liveCandidate || liveSample
+                      ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                      : 'bg-slate-950/80 border-amber-500/40 text-amber-300'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      liveCandidate || liveSample ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                    }`}
+                  />
+                  {liveCandidate || liveSample
+                    ? `Ball Detected${liveSample ? ` (${Math.round(liveSample.confidence * 100)}%)` : ''}`
+                    : 'No Ball Detected'}
+                </div>
+              )}
 
               {/* Synthetic Camera Simulator Canvas */}
               <canvas
@@ -864,7 +916,7 @@ export function Dashboard() {
                   <Video className="w-8 h-8 text-slate-600" />
                   <div className="space-y-1">
                     <div className="text-sm font-semibold text-slate-300">
-                      Waiting for Phone Camera Stream
+                      {connectionMessage || 'Waiting for Phone Camera Stream'}
                     </div>
                     <p className="text-xs text-slate-500 max-w-sm">
                       Scan the QR code for room <span className="font-mono-tabular text-cyan-400">{roomCode}</span>,
@@ -872,13 +924,20 @@ export function Dashboard() {
                       worker immediately.
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
                       onClick={() => setShowQrModal(true)}
                       className="px-3 py-1.5 rounded-lg bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5"
                     >
                       <QrCode className="w-3.5 h-3.5" />
                       Show QR Code
+                    </button>
+                    <button
+                      onClick={() => hostRef.current?.reconnect()}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-semibold text-xs flex items-center gap-1.5 hover:border-cyan-400"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Reconnect
                     </button>
                     <button
                       onClick={() => setSimEnabled(true)}
@@ -933,16 +992,27 @@ export function Dashboard() {
                   strokeWidth="0.0025"
                 />
 
-                {/* Live detection reticle */}
+                {/* Live detection reticle + bounding box */}
                 {liveCandidate && !frozenSummary && (
-                  <circle
-                    cx={liveCandidate.x}
-                    cy={liveCandidate.y}
-                    r="0.018"
-                    fill="none"
-                    stroke="#f59e0b"
-                    strokeWidth="0.004"
-                  />
+                  <g>
+                    <rect
+                      x={liveCandidate.bbox.minX / 480}
+                      y={liveCandidate.bbox.minY / 270}
+                      width={Math.max(0.012, (liveCandidate.bbox.maxX - liveCandidate.bbox.minX + 1) / 480)}
+                      height={Math.max(0.018, (liveCandidate.bbox.maxY - liveCandidate.bbox.minY + 1) / 270)}
+                      fill="rgba(16, 185, 129, 0.14)"
+                      stroke="#10b981"
+                      strokeWidth="0.003"
+                    />
+                    <circle
+                      cx={liveCandidate.x}
+                      cy={liveCandidate.y}
+                      r="0.02"
+                      fill="none"
+                      stroke="#10b981"
+                      strokeWidth="0.004"
+                    />
+                  </g>
                 )}
 
                 {/* Draggable corner handles */}
@@ -1261,9 +1331,23 @@ export function Dashboard() {
             <div className="bg-white rounded-xl p-3 flex items-center justify-center mx-auto w-56 h-56">
               {qrUrl && <img src={qrUrl} alt="Pairing QR" className="w-full h-full" />}
             </div>
-            <div className="text-center space-y-1">
-              <div className="text-sm font-mono-tabular font-bold text-cyan-300">{roomCode}</div>
-              <p className="text-[11px] text-slate-400 break-all">{cameraPairUrl}</p>
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={roomCode}
+                  onChange={(e) => setRoomCode(normalizeRoomCode(e.target.value))}
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono-tabular font-bold text-cyan-300 focus:outline-none focus:border-cyan-400"
+                />
+                <button
+                  onClick={() => hostRef.current?.reconnect()}
+                  className="px-3 py-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/30 flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reconnect
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400 text-center break-all">{cameraPairUrl}</p>
             </div>
           </div>
         </div>

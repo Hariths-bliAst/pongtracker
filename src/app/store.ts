@@ -31,6 +31,32 @@ export interface RemoteStreamStatus {
 }
 
 const SESSION_HISTORY_KEY = 'ppv3d_session_history_v1';
+const ROOM_CODE_KEY = 'ppv3d_room_code_v1';
+
+function loadInitialRoomCode(): string {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const saved = window.localStorage.getItem(ROOM_CODE_KEY);
+      if (saved && saved.startsWith('ppv3d-')) return saved;
+      const generated = generateRoomCode();
+      window.localStorage.setItem(ROOM_CODE_KEY, generated);
+      return generated;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return generateRoomCode();
+}
+
+function persistRoomCode(code: string): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(ROOM_CODE_KEY, code);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function loadSessionHistory(): RallySummary[] {
   try {
@@ -143,7 +169,7 @@ const initialPresets = typeof window !== 'undefined' ? loadPresets() : [];
 const initialCal = getActivePreset();
 
 export const useAppStore = create<AppState>((set, get) => ({
-  roomCode: generateRoomCode(),
+  roomCode: loadInitialRoomCode(),
   connectionState: 'idle',
   connectionMessage: '',
   rttMs: null,
@@ -171,7 +197,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   sessionHistory: typeof window !== 'undefined' ? loadSessionHistory() : [],
 
-  setRoomCode: (code) => set({ roomCode: code }),
+  setRoomCode: (code) => {
+    persistRoomCode(code);
+    set({ roomCode: code });
+  },
   setConnectionState: (connectionState, message = '') =>
     set({ connectionState, connectionMessage: message }),
   setRttMs: (rttMs) => set({ rttMs }),

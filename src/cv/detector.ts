@@ -51,8 +51,8 @@ export class BallDetector {
     const { width, height, pixelCount, prevLuma, binaryMask, visited, queue } = this;
     const motionThresh = Math.max(8, Math.min(120, opts.threshold));
     const minArea = opts.minArea ?? 3;
-    const maxArea = opts.maxArea ?? 450;
-    const minCircularity = opts.minCircularity ?? 0.55;
+    const maxArea = opts.maxArea ?? 650;
+    const minCircularity = opts.minCircularity ?? 0.42;
     const isWhite = opts.ballColor === 'white';
 
     binaryMask.fill(0);
@@ -75,9 +75,9 @@ export class BallDetector {
             const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
             const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
             const sat = (maxC - minC) / (maxC + 1);
-            colorPass = luma >= 165 && sat <= 0.30;
+            colorPass = luma >= 140 && sat <= 0.38;
           } else {
-            colorPass = r >= 145 && r > g * 1.12 && r > b * 1.65 && g > b * 1.1;
+            colorPass = r >= 135 && r > g * 1.1 && r > b * 1.5 && g > b * 1.05;
           }
           if (colorPass) {
             binaryMask[i] = 1;
@@ -201,7 +201,7 @@ export class BallDetector {
       const bw = maxX - minX + 1;
       const bh = maxY - minY + 1;
       const aspect = bw / bh;
-      if (aspect < 0.4 || aspect > 2.5) continue;
+      if (aspect < 0.30 || aspect > 3.30) continue;
 
       // Discrete perimeter slightly overestimates small blobs; relax slightly when area < 12
       const rawCircularity =

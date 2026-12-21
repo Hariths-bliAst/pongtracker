@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+export type CameraRotation = 0 | 90 | 180 | 270;
+
 export interface CameraConfig {
   resolution: '720p' | '1080p';
   fps: 30 | 60;
@@ -9,7 +11,10 @@ export interface CameraConfig {
 export interface TrackStats {
   width: number;
   height: number;
+  rawWidth: number;
+  rawHeight: number;
   fps: number;
+  isPortraitRaw: boolean;
 }
 
 interface WakeLockSentinelLike {
@@ -17,30 +22,200 @@ interface WakeLockSentinelLike {
   addEventListener?: (event: string, listener: () => void) => void;
 }
 
+/**
+ * Manages rear/front getUserMedia capture, optional 90/180/270-degree canvas rotation
+ * so a portrait-locked phone mounted sideways outputs a true horizontal 16:9 MediaStream,
+ * wake lock, and torch capability.
+ */
 export function useCameraStream(initial: CameraConfig) {
   const [config, setConfig] = useState<CameraConfig>(initial);
-  const [stream, setStream] = useState<MediaStream | null>(null);
+  const [rotation, setRotationState] = useState<CameraRotation>(0);
+  const [rawStream, setRawStream] = useState<MediaStream | null>(null);
+  const [outputStream, setOutputStream] = useState<MediaStream | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [stats, setStats] = useState<TrackStats>({ width: 0, height: 0, fps: 0 });
+  const [stats, setStats] = useState<TrackStats>({
+    width: 0,
+    height: 0,
+    rawWidth: 0,
+    rawHeight: 0,
+    fps: 0,
+    isPortraitRaw: false,
+  });
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
 
-  const streamRef = useRef<MediaStream | null>(null);
+  const rawStreamRef = useRef<MediaStream | null>(null);
+  const rotCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rotVideoRef = useRef<HTMLVideoElement | null>(null);
+  const rotStreamRef = useRef<MediaStream | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
 
-  const stopStream = useCallback(() => {
-    if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) {
+  const cleanupRotation = useCallback(() => {
+    if (rotStreamRef.current) {
+      for (const track of rotStreamRef.current.getTracks()) {
         track.stop();
       }
-      streamRef.current = null;
+      rotStreamRef.current = null;
     }
-    setStream(null);
-    setStats({ width: 0, height: 0, fps: 0 });
+    if (rotVideoRef.current) {
+      rotVideoRef.current.srcObject = null;
+      rotVideoRef.current = null;
+    }
+  }, []);
+
+  const stopStream = useCallback(() => {
+    cleanupRotation();
+    if (rawStreamRef.current) {
+      for (const track of rawStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      rawStreamRef.current = null;
+    }
+    setRawStream(null);
+    setOutputStream(null);
+    setStats({
+      width: 0,
+      height: 0,
+      rawWidth: 0,
+      rawHeight: 0,
+      fps: 0,
+      isPortraitRaw: false,
+    });
     setTorchOn(false);
     setTorchSupported(false);
-  }, []);
+  }, [cleanupRotation]);
+
+  // Build rotated landscape outputStream whenever rawStream or rotation changes
+  useEffect(() => {
+    cleanupRotation();
+
+    if (!rawStream) {
+      setOutputStream(null);
+      return;
+    }
+
+    const track = rawStream.getVideoTracks()[0];
+    const settings = track?.getSettings() ?? {};
+    const rawW = settings.width ?? (config.resolution === '1080p' ? 1920 : 1280);
+    const rawH = settings.height ?? (config.resolution === '1080p' ? 1080 : 720);
+    const actualFps = Math.round(settings.frameRate ?? config.fps);
+    const isPortraitRaw = rawH > rawW;
+
+    if (rotation === 0) {
+      setOutputStream(rawStream);
+      setStats({
+        width: rawW,
+        height: rawH,
+        rawWidth: rawW,
+        rawHeight: rawH,
+        fps: actualFps,
+        isPortraitRaw,
+      });
+      return;
+    }
+
+    const swap = rotation === 90 || rotation === 270;
+    const outW = swap ? rawH : rawW;
+    const outH = swap ? rawW : rawH;
+
+    const canvas = rotCanvasRef.current ?? document.createElement('canvas');
+    rotCanvasRef.current = canvas;
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      setOutputStream(rawStream);
+      return;
+    }
+
+    const hiddenVideo = document.createElement('video');
+    hiddenVideo.muted = true;
+    hiddenVideo.playsInline = true;
+    hiddenVideo.autoplay = true;
+    hiddenVideo.srcObject = rawStream;
+    void hiddenVideo.play().catch(() => undefined);
+    rotVideoRef.current = hiddenVideo;
+
+    let cancelled = false;
+    let rafId = 0;
+    let rvfcId = 0;
+
+    const drawFrame = () => {
+      if (cancelled || hiddenVideo.readyState < 2) return;
+      const vw = hiddenVideo.videoWidth || rawW;
+      const vh = hiddenVideo.videoHeight || rawH;
+      const targetOutW = swap ? vh : vw;
+      const targetOutH = swap ? vw : vh;
+
+      if (canvas.width !== targetOutW || canvas.height !== targetOutH) {
+        canvas.width = targetOutW;
+        canvas.height = targetOutH;
+      }
+
+      ctx.save();
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate((rotation * Math.PI) / 180);
+      ctx.drawImage(hiddenVideo, -vw / 2, -vh / 2, vw, vh);
+      ctx.restore();
+    };
+
+    const hasRvfc = 'requestVideoFrameCallback' in hiddenVideo;
+    if (hasRvfc) {
+      const onFrame = () => {
+        if (cancelled) return;
+        drawFrame();
+        rvfcId = (
+          hiddenVideo as HTMLVideoElement & {
+            requestVideoFrameCallback: (cb: () => void) => number;
+          }
+        ).requestVideoFrameCallback(onFrame);
+      };
+      rvfcId = (
+        hiddenVideo as HTMLVideoElement & {
+          requestVideoFrameCallback: (cb: () => void) => number;
+        }
+      ).requestVideoFrameCallback(onFrame);
+    } else {
+      const loop = () => {
+        if (cancelled) return;
+        drawFrame();
+        rafId = requestAnimationFrame(loop);
+      };
+      rafId = requestAnimationFrame(loop);
+    }
+
+    const captureFn = canvas.captureStream?.bind(canvas);
+    if (!captureFn) {
+      setOutputStream(rawStream);
+      return;
+    }
+
+    const rotatedStream = captureFn(Math.min(60, Math.max(24, actualFps || config.fps)));
+    rotStreamRef.current = rotatedStream;
+    setOutputStream(rotatedStream);
+    setStats({
+      width: outW,
+      height: outH,
+      rawWidth: rawW,
+      rawHeight: rawH,
+      fps: actualFps,
+      isPortraitRaw,
+    });
+
+    return () => {
+      cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (hasRvfc && 'cancelVideoFrameCallback' in hiddenVideo) {
+        (
+          hiddenVideo as HTMLVideoElement & {
+            cancelVideoFrameCallback: (id: number) => void;
+          }
+        ).cancelVideoFrameCallback(rvfcId);
+      }
+      cleanupRotation();
+    };
+  }, [rawStream, rotation, config.resolution, config.fps, cleanupRotation]);
 
   const startStream = useCallback(
     async (override?: Partial<CameraConfig>): Promise<MediaStream | null> => {
@@ -58,45 +233,78 @@ export function useCameraStream(initial: CameraConfig) {
       const width = target.resolution === '1080p' ? 1920 : 1280;
       const height = target.resolution === '1080p' ? 1080 : 720;
 
+      let nextStream: MediaStream;
       try {
-        const nextStream = await navigator.mediaDevices.getUserMedia({
+        nextStream = await navigator.mediaDevices.getUserMedia({
           audio: false,
           video: {
             facingMode: { ideal: target.facingMode },
             width: { ideal: width },
             height: { ideal: height },
-            frameRate: { ideal: target.fps, max: target.fps },
+            aspectRatio: { ideal: 16 / 9 },
+            frameRate: { ideal: target.fps },
           },
         });
-
-        streamRef.current = nextStream;
-        setStream(nextStream);
-
-        const track = nextStream.getVideoTracks()[0];
-        if (track) {
-          const settings = track.getSettings();
-          setStats({
-            width: settings.width ?? width,
-            height: settings.height ?? height,
-            fps: Math.round(settings.frameRate ?? target.fps),
+      } catch {
+        // Fallback with minimal constraints if a mobile browser rejects ideal resolution/aspect
+        try {
+          nextStream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { facingMode: target.facingMode },
           });
-          const caps = track.getCapabilities?.() as { torch?: boolean } | undefined;
-          setTorchSupported(Boolean(caps?.torch));
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : 'Unable to access camera. Check permissions.';
+          setError(msg);
+          return null;
         }
-
-        return nextStream;
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Unable to access camera. Check permissions.';
-        setError(msg);
-        return null;
       }
+
+      rawStreamRef.current = nextStream;
+      setRawStream(nextStream);
+
+      const track = nextStream.getVideoTracks()[0];
+      if (track) {
+        const caps = track.getCapabilities?.() as { torch?: boolean } | undefined;
+        setTorchSupported(Boolean(caps?.torch));
+      }
+
+      return nextStream;
     },
     [config, stopStream],
   );
 
+  const cycleRotation = useCallback(() => {
+    setRotationState((prev) => (((prev + 90) % 360) as CameraRotation));
+  }, []);
+
+  const setRotation = useCallback((deg: CameraRotation) => {
+    setRotationState(deg);
+  }, []);
+
+  const lockLandscapeFullscreen = useCallback(async () => {
+    try {
+      const el = document.documentElement;
+      if (el.requestFullscreen && !document.fullscreenElement) {
+        await el.requestFullscreen();
+      }
+    } catch {
+      // Fullscreen may be unsupported (e.g., iOS Safari)
+    }
+    try {
+      const orient = screen.orientation as ScreenOrientation & {
+        lock?: (mode: 'landscape') => Promise<void>;
+      };
+      if (orient?.lock) {
+        await orient.lock('landscape');
+      }
+    } catch {
+      // Orientation lock optional
+    }
+  }, []);
+
   const toggleTorch = useCallback(async () => {
-    const track = streamRef.current?.getVideoTracks()[0];
+    const track = rawStreamRef.current?.getVideoTracks()[0];
     if (!track || !torchSupported) return;
     const next = !torchOn;
     try {
@@ -144,7 +352,9 @@ export function useCameraStream(initial: CameraConfig) {
 
   return {
     config,
-    stream,
+    rotation,
+    stream: outputStream,
+    rawStream,
     error,
     stats,
     torchSupported,
@@ -152,6 +362,9 @@ export function useCameraStream(initial: CameraConfig) {
     wakeLockActive,
     startStream,
     stopStream,
+    cycleRotation,
+    setRotation,
+    lockLandscapeFullscreen,
     toggleTorch,
     setWakeLock,
   };

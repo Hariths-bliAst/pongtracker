@@ -5,6 +5,7 @@ import {
   classifyTablePoint,
   velocityToKmh,
 } from '../src/cv/analytics';
+import { BallDetector } from '../src/cv/detector';
 import {
   computeTableHomography,
   isPointInTableBounds,
@@ -221,5 +222,77 @@ describe('analytics & ringBuffer', () => {
     expect(summary.outcome).toBe('SCORE');
     expect(summary.lastShotSamples.length).toBe(51);
     expect(summary.peakSpeedKmh).toBe(36);
+  });
+});
+
+describe('BallDetector indoor lighting', () => {
+  const paintFrame = (
+    w: number,
+    h: number,
+    ball?: { cx: number; cy: number; r: number; rgb: [number, number, number] },
+  ) => {
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        // Dark matte ITTF table background
+        data[idx] = 20;
+        data[idx + 1] = 48;
+        data[idx + 2] = 92;
+        data[idx + 3] = 255;
+        if (ball && Math.hypot(x - ball.cx, y - ball.cy) <= ball.r) {
+          data[idx] = ball.rgb[0];
+          data[idx + 1] = ball.rgb[1];
+          data[idx + 2] = ball.rgb[2];
+        }
+      }
+    }
+    return data;
+  };
+
+  it('detects moving white and orange balls and rejects static background', () => {
+    const w = 160;
+    const h = 90;
+    const mask = new Uint8Array(w * h).fill(1);
+
+    // White ball under slightly warm indoor lighting
+    const whiteDet = new BallDetector(w, h);
+    expect(
+      whiteDet.detect(paintFrame(w, h, { cx: 40, cy: 45, r: 4, rgb: [215, 205, 185] }), mask, {
+        ballColor: 'white',
+        threshold: 24,
+      }),
+    ).toBeNull(); // first frame seeds background
+
+    // Static ball produces no detection
+    expect(
+      whiteDet.detect(paintFrame(w, h, { cx: 40, cy: 45, r: 4, rgb: [215, 205, 185] }), mask, {
+        ballColor: 'white',
+        threshold: 24,
+      }),
+    ).toBeNull();
+
+    // Moving ball is detected accurately
+    const whiteHit = whiteDet.detect(
+      paintFrame(w, h, { cx: 68, cy: 45, r: 4, rgb: [215, 205, 185] }),
+      mask,
+      { ballColor: 'white', threshold: 24 },
+    );
+    expect(whiteHit).not.toBeNull();
+    expect(whiteHit!.x).toBeCloseTo(68 / w, 1);
+
+    // Orange ball detection
+    const orangeDet = new BallDetector(w, h);
+    orangeDet.detect(paintFrame(w, h, { cx: 30, cy: 35, r: 4, rgb: [235, 130, 45] }), mask, {
+      ballColor: 'orange',
+      threshold: 24,
+    });
+    const orangeHit = orangeDet.detect(
+      paintFrame(w, h, { cx: 60, cy: 40, r: 4, rgb: [235, 130, 45] }),
+      mask,
+      { ballColor: 'orange', threshold: 24 },
+    );
+    expect(orangeHit).not.toBeNull();
+    expect(orangeHit!.x).toBeCloseTo(60 / w, 1);
   });
 });
