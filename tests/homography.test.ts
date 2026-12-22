@@ -13,6 +13,7 @@ import {
 } from '../src/cv/camera3d';
 import { BallDetector } from '../src/cv/detector';
 import { BallisticTracker3D, CONFIRM_HITS } from '../src/cv/physicsTracker';
+import { autoDetectTableCorners } from '../src/cv/tableAutoDetect';
 import {
   computeTableHomography,
   isPointInTableBounds,
@@ -413,6 +414,120 @@ describe('BallisticTracker3D physics & distractor rejection', () => {
     expect(reboundRes.bounce).not.toBeNull();
     expect(reboundRes.bounce?.tableX).toBeCloseTo(208, 1);
     expect(reboundRes.bounce?.tableY).toBeCloseTo(82, 1);
+  });
+
+  it('emits ZERO phantom bounces during steady aerial flight with speed jitter', () => {
+    const tr = new BallisticTracker3D(260);
+    const dt = 1 / 30;
+    let bounceCount = 0;
+
+    for (let i = 0; i < 12; i++) {
+      const jitter = i % 2 === 0 ? 18 : -18;
+      const res = tr.update(
+        {
+          x: 40 + i * 14,
+          y: 76.25,
+          z: 28 + Math.sin(i * 0.3) * 4 + jitter * 0.05,
+          px: (40 + i * 14) / 274,
+          py: 0.35,
+          vyImg: 0.02,
+        },
+        dt,
+        i * 33.3,
+        true,
+      );
+      if (res.bounce) bounceCount++;
+    }
+    expect(bounceCount).toBe(0);
+  });
+});
+
+describe('tableAutoDetect & vivid orange fence rejection', () => {
+  it('auto-detects 4 corners of a tilted dark teal-blue tabletop with white lines', () => {
+    const w = 160;
+    const h = 90;
+    const data = new Uint8ClampedArray(w * h * 4);
+
+    // Fill warm patio floor/fence background
+    for (let i = 0; i < w * h; i++) {
+      data[i * 4] = 160;
+      data[i * 4 + 1] = 148;
+      data[i * 4 + 2] = 132;
+      data[i * 4 + 3] = 255;
+    }
+
+    // Paint tilted trapezoid tabletop: TL(34,36) TR(126,34) BR(148,66) BL(12,68)
+    for (let y = 35; y <= 67; y++) {
+      const u = (y - 35) / 32;
+      const xMin = Math.round(34 + (12 - 34) * u);
+      const xMax = Math.round(126 + (148 - 126) * u);
+      for (let x = xMin; x <= xMax; x++) {
+        const idx = (y * w + x) * 4;
+        // White center line to verify morphological bridge closes it
+        if (Math.abs(y - 50) <= 0 || Math.abs(x - 80) <= 0) {
+          data[idx] = 235;
+          data[idx + 1] = 235;
+          data[idx + 2] = 235;
+        } else {
+          // Dark ITTF teal-blue tabletop
+          data[idx] = 20;
+          data[idx + 1] = 68;
+          data[idx + 2] = 84;
+        }
+      }
+    }
+
+    const res = autoDetectTableCorners(data, w, h);
+    expect(res).not.toBeNull();
+    expect(res!.coverage).toBeGreaterThan(0.15);
+    expect(res!.corners[0].x).toBeLessThan(0.30); // TL
+    expect(res!.corners[1].x).toBeGreaterThan(0.70); // TR
+    expect(res!.corners[2].x).toBeGreaterThan(0.84); // BR
+    expect(res!.corners[3].x).toBeLessThan(0.16); // BL
+  });
+
+  it('rejects muted brown wooden fence pixels when searching for vivid orange ball', () => {
+    const w = 160;
+    const h = 90;
+    const mask = new Uint8Array(w * h).fill(1);
+    const det = new BallDetector(w, h);
+    const makeFrame = (ball?: { cx: number; cy: number; r: number; rgb: [number, number, number] }) => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = (y * w + x) * 4;
+          data[idx] = 20;
+          data[idx + 1] = 48;
+          data[idx + 2] = 92;
+          data[idx + 3] = 255;
+          if (ball && Math.hypot(x - ball.cx, y - ball.cy) <= ball.r) {
+            data[idx] = ball.rgb[0];
+            data[idx + 1] = ball.rgb[1];
+            data[idx + 2] = ball.rgb[2];
+          }
+        }
+      }
+      return data;
+    };
+
+    // Seed background
+    det.detect(makeFrame(), mask, { ballColor: 'orange', threshold: 24 });
+
+    // Muted brown wood fence slat moving -> must be rejected
+    const brownHit = det.detect(
+      makeFrame({ cx: 60, cy: 40, r: 4, rgb: [128, 76, 48] }),
+      mask,
+      { ballColor: 'orange', threshold: 24 },
+    );
+    expect(brownHit).toBeNull();
+
+    // Vivid orange ping-pong ball -> must be detected!
+    const orangeHit = det.detect(
+      makeFrame({ cx: 95, cy: 42, r: 4, rgb: [245, 128, 30] }),
+      mask,
+      { ballColor: 'orange', threshold: 24 },
+    );
+    expect(orangeHit).not.toBeNull();
   });
 });
 

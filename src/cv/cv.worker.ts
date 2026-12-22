@@ -41,6 +41,7 @@ let pose: CameraPose3D | null = null;
 let activeCameraMode: 'side3d' | 'overhead' = 'overhead';
 let expectedBallDiamPx = 7;
 let roiMask: Uint8Array = new Uint8Array(PROC_WIDTH * PROC_HEIGHT).fill(1);
+let tableMask: Uint8Array = new Uint8Array(PROC_WIDTH * PROC_HEIGHT).fill(1);
 let calibration: TableCalibration | null = null;
 
 let lastFrameT = -1;
@@ -85,6 +86,7 @@ function applyCalibration(cal: TableCalibration): void {
             ? 'side3d'
             : 'overhead';
     roiMask = rasterizeRoiMask(cal.roiPolygon, PROC_WIDTH, PROC_HEIGHT);
+    tableMask = rasterizeRoiMask(cal.corners, PROC_WIDTH, PROC_HEIGHT);
     post({
       type: 'READY',
       validCalibration: true,
@@ -170,11 +172,11 @@ function processRgba(rgba: Uint8ClampedArray, t: number, procStart: number): voi
   let matched = tracker.pickBestCandidate(candidates, projectFn, dtSec, isValidAirspace);
   let usedStaticAnchor = false;
 
-  // Periodic static ball anchor check so resting balls stay pinned on the table
+  // Periodic static ball anchor check strictly on tabletop mask (never pots/fences behind table!)
   if (!matched && frameCounter % 8 === 0) {
     const anchor = ballDetector.detectStaticAnchor(
       rgba,
-      roiMask,
+      tableMask,
       {
         ballColor: calibration.ballColor,
         threshold: calibration.threshold,

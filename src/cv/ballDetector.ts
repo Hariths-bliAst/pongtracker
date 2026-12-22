@@ -116,16 +116,24 @@ export class HybridBallDetector {
 
         let fgPass = false;
         if (isWhite) {
-          if (luma - bgL >= bgThresh && luma - prevL >= frameThresh && luma >= 145) {
+          if (luma - bgL >= bgThresh && luma - prevL >= frameThresh && luma >= 160) {
             const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
             const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
             const sat = (maxC - minC) / (maxC + 1);
-            fgPass = sat <= 0.36;
+            fgPass = sat <= 0.28;
           }
         } else {
-          const redVsBg = r - bgR >= motionThresh * 0.8;
+          // Strict vivid orange gate: rejects muted brown wood fences & terracotta pots
+          const redVsBg = r - bgR >= motionThresh * 0.85;
           if ((redVsBg || bgDeltaAbs >= bgThresh) && frameDeltaAbs >= frameThresh) {
-            fgPass = r >= 135 && r > g * 1.12 && r > b * 1.55 && g > b * 1.05;
+            const chroma = (r - b) / (r + 1);
+            fgPass =
+              r >= 155 &&
+              b <= 110 &&
+              r - b >= 70 &&
+              g >= 55 &&
+              g <= r * 0.94 &&
+              chroma >= 0.42;
           }
         }
 
@@ -174,16 +182,25 @@ export class HybridBallDetector {
       const luma = (77 * r + 150 * g + 29 * b) >> 8;
 
       if (isWhite) {
-        if (luma >= 180) {
+        if (luma >= 185) {
           const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
           const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
           const sat = (maxC - minC) / (maxC + 1);
-          if (sat <= 0.25) {
+          if (sat <= 0.22) {
             binaryMask[i] = 1;
           }
         }
       } else {
-        if (r >= 155 && r > g * 1.18 && r > b * 1.7 && g > b * 1.08) {
+        // Strict vivid orange static anchor gate
+        const chroma = (r - b) / (r + 1);
+        if (
+          r >= 165 &&
+          b <= 105 &&
+          r - b >= 80 &&
+          g >= 60 &&
+          g <= r * 0.92 &&
+          chroma >= 0.46
+        ) {
           binaryMask[i] = 1;
         }
       }

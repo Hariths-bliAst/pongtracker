@@ -37,6 +37,7 @@ let pose: CameraPose3D | null = null;
 let activeCameraMode: 'side3d' | 'overhead' = 'overhead';
 let expectedBallDiamPx = 7;
 let roiMask: Uint8Array = new Uint8Array(PROC_WIDTH * PROC_HEIGHT).fill(1);
+let tableMask: Uint8Array = new Uint8Array(PROC_WIDTH * PROC_HEIGHT).fill(1);
 let calibration: TableCalibration | null = null;
 
 let durationSec = 0;
@@ -107,6 +108,7 @@ self.onmessage = (event: MessageEvent<AnalyzeWorkerInMessage>) => {
               ? 'side3d'
               : 'overhead';
       roiMask = rasterizeRoiMask(calibration.roiPolygon, PROC_WIDTH, PROC_HEIGHT);
+      tableMask = rasterizeRoiMask(calibration.corners, PROC_WIDTH, PROC_HEIGHT);
       post({
         type: 'READY',
         validCalibration: true,
@@ -188,11 +190,11 @@ self.onmessage = (event: MessageEvent<AnalyzeWorkerInMessage>) => {
     let matched = tracker.pickBestCandidate(candidates, projectFn, dtSec, isValidAirspace);
     let usedStaticAnchor = false;
 
-    // 2. Hybrid Static Anchor Path: runs at low rate (every 6 frames) or when fast path misses
+    // 2. Hybrid Static Anchor Path strictly on tabletop mask (never background pots/fences!)
     if (!matched && (msg.frameIndex % 6 === 0 || !tracker.isActive())) {
       const anchor = ballDetector.detectStaticAnchor(
         rgba,
-        roiMask,
+        tableMask,
         {
           ballColor: calibration.ballColor,
           threshold: calibration.threshold,

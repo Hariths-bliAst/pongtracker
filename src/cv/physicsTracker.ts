@@ -63,7 +63,7 @@ export class BallisticTracker3D {
   private track: InternalTrack | null = null;
   private readonly bounceCooldownMs: number;
 
-  constructor(bounceCooldownMs = 180) {
+  constructor(bounceCooldownMs = 260) {
     this.bounceCooldownMs = bounceCooldownMs;
   }
 
@@ -321,34 +321,33 @@ export class BallisticTracker3D {
       tr.confirmed = true;
     }
 
-    // 5. Physics Bounce Detection (with refractory cooldown)
+    // 5. Strict Physics Bounce Detection (prevents phantom bounce floods!)
     let bounce: BounceEvent | null = null;
-    if (tr.confirmed) {
+    if (tr.confirmed && tr.hits >= 4 && planeSpeedKmh >= 8) {
       const inCooldown = tMs - tr.lastBounceT < this.bounceCooldownMs;
+      const bx = isSideView && meas.groundPt ? meas.groundPt.x : tr.x;
+      const by = isSideView && meas.groundPt ? meas.groundPt.y : tr.y;
+      const nearTable =
+        bx >= -15 && bx <= 289 && by >= -15 && by <= 168 && tr.z < 12;
+
       const vzBounce =
-        isSideView && prevVz < -55 && tr.vz > 25 && tr.z < 18;
+        isSideView && prevVz < -75 && tr.vz > 20 && nearTable;
       const vyImgFlip =
         isSideView &&
         tr.prevVyImg !== null &&
         meas.vyImg !== undefined &&
-        tr.prevVyImg > 0.16 &&
-        meas.vyImg < -0.04 &&
-        tr.z < 18;
+        tr.prevVyImg > 0.20 &&
+        meas.vyImg < -0.05 &&
+        nearTable;
       const vxSignFlip =
-        !isSideView && prevVx * tr.vx < 0 && Math.abs(prevVx) > 65 && Math.abs(tr.vx) > 35;
+        !isSideView && prevVx * tr.vx < 0 && Math.abs(prevVx) > 75 && Math.abs(tr.vx) > 45;
       const vySignFlip =
-        !isSideView && prevVy * tr.vy < 0 && Math.abs(prevVy) > 45 && Math.abs(tr.vy) > 30;
-      const sharpDecel =
-        tr.prevSpeedKmh > 18 &&
-        (tr.prevSpeedKmh - planeSpeedKmh) / tr.prevSpeedKmh > 0.28 &&
-        planeSpeedKmh > 8;
+        !isSideView && prevVy * tr.vy < 0 && Math.abs(prevVy) > 55 && Math.abs(tr.vy) > 35;
 
-      if (!inCooldown && (vzBounce || vyImgFlip || vxSignFlip || vySignFlip || sharpDecel)) {
-        const bx = isSideView && meas.groundPt ? meas.groundPt.x : tr.x;
-        const by = isSideView && meas.groundPt ? meas.groundPt.y : tr.y;
+      if (!inCooldown && (vzBounce || vyImgFlip || vxSignFlip || vySignFlip)) {
         const cls = classifyTablePoint(bx, by);
         const side: 'near' | 'far' = bx < NET_X_CM ? 'far' : 'near';
-        if (side !== tr.lastBounceSide || tMs - tr.lastBounceT > 320) {
+        if (side !== tr.lastBounceSide || tMs - tr.lastBounceT > 420) {
           tr.lastBounceT = tMs;
           tr.lastBounceSide = side;
           tr.z = BALL_RADIUS_CM;

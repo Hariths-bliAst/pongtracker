@@ -23,6 +23,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Scan,
   Sliders,
   Sparkles,
   Trash2,
@@ -35,11 +36,13 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../app/store';
 import { extractAndAnalyzeClip } from '../capture/frameExtractor';
+import { PROC_HEIGHT, PROC_WIDTH } from '../cv/ballDetector';
 import { projectTable3D, solveCameraPose3D } from '../cv/camera3d';
 import { analyzeContacts, evaluateRallyContacts } from '../cv/contactEngine';
 import { validateCorners } from '../cv/homography';
 import { analyzeRallyEvents } from '../cv/rallyEngine';
 import { expandQuadToRoi } from '../cv/roiMask';
+import { autoDetectTableCorners } from '../cv/tableAutoDetect';
 import { computeDynamicVarWindow } from '../replay/varClipper';
 import { loadVarVideoBlob } from '../replay/varStore';
 import { HeatmapCanvas } from '../scene/HeatmapCanvas';
@@ -98,7 +101,6 @@ export function ReplayDashboard() {
     setConnectionState,
     rttMs,
     setRttMs,
-    remoteStatus,
     setRemoteStatus,
     autoVarEnabled,
     setAutoVarEnabled,
@@ -158,9 +160,14 @@ export function ReplayDashboard() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [replayVideoUrl, setReplayVideoUrl] = useState<string | null>(null);
   const [savingPoint, setSavingPoint] = useState(false);
+  const [activeTab, setActiveTab] = useState<'live' | 'replays'>('live');
+  const [showPresetDrawer, setShowPresetDrawer] = useState(false);
+  const [inPlayActive, setInPlayActive] = useState(false);
+  const [autoNotice, setAutoNotice] = useState<string | null>(null);
 
   const calContainerRef = useRef<HTMLDivElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const offlineVideoRef = useRef<HTMLVideoElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const presetInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -175,11 +182,20 @@ export function ReplayDashboard() {
   const rallySamplesRef = useRef<BallSample[]>([]);
   const rallyBatsRef = useRef<BatSample[]>([]);
   const rallyBouncesRef = useRef<BounceEvent[]>([]);
+  const lastMovingAtRef = useRef<number>(0);
+  const inPlayRef = useRef(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recChunksRef = useRef<Blob[]>([]);
   const recStartMsRef = useRef<number>(0);
   const autoVarCooldownRef = useRef<number>(0);
   const savingLockRef = useRef(false);
+
+  const showNotice = useCallback((msg: string) => {
+    setAutoNotice(msg);
+    window.setTimeout(() => {
+      setAutoNotice((cur) => (cur === msg ? null : cur));
+    }, 3600);
+  }, []);
 
   // Sync URL ?room= into store
   useEffect(() => {
@@ -298,6 +314,9 @@ export function ReplayDashboard() {
         rallySamplesRef.current = [];
         rallyBatsRef.current = [];
         rallyBouncesRef.current = [];
+        inPlayRef.current = false;
+        setInPlayActive(false);
+        lastMovingAtRef.current = 0;
         liveWorkerRef.current?.postMessage({ type: 'RESET' });
         setLiveSnapshot({ liveSample: null, liveCandidate: null, livePeakSpeedKmh: 0, liveShotCount: 0 });
 
@@ -374,12 +393,13 @@ export function ReplayDashboard() {
         }
 
         await saveRecordedVarEvent(varEvent, videoBlob);
+        showNotice(`Saved Pt #${varEvent.pointNumber} (${formatVerdictLabel(varEvent.verdict)}) to Local DB`);
       } finally {
         savingLockRef.current = false;
         setSavingPoint(false);
       }
     },
-    [harvestRallyVideoBlob, remoteStream, saveRecordedVarEvent, setLiveSnapshot],
+    [harvestRallyVideoBlob, remoteStream, saveRecordedVarEvent, setLiveSnapshot, showNotice],
   );
 
   // Spawn live CV Web Worker for incoming phone camera stream
@@ -412,6 +432,22 @@ export function ReplayDashboard() {
         if (msg.sample) {
           rallySamplesRef.current.push(msg.sample);
           if (rallySamplesRef.current.length > 420) rallySamplesRef.current.splice(0, 120);
+          if (msg.sample.speedKmh >= 10 && !msg.sample.isPredicted) {
+            lastMovingAtRef.current = performance.now();
+          }
+          // Detect start of active rally (IN_PLAY)
+          if (!inPlayRef.current && rallySamplesRef.current.length >= 4) {
+            const recent = rallySamplesRef.current.slice(-5);
+            const pathLen = Math.hypot(
+              recent[recent.length - 1].tableX - recent[0].tableX,
+              recent[recent.length - 1].tableY - recent[0].tableY,
+            );
+            const avgSpd = recent.reduce((a, b) => a + b.speedKmh, 0) / recent.length;
+            if (avgSpd >= 10 && pathLen >= 20) {
+              inPlayRef.current = true;
+              setInPlayActive(true);
+            }
+          }
         }
         if (msg.bounce) {
           rallyBouncesRef.current.push(msg.bounce);
@@ -432,21 +468,38 @@ export function ReplayDashboard() {
           });
         }
 
-        // Optional Auto-VAR point detection check (every ~30 frames)
+        // Hands-free Auto-VAR point detection & auto-record while IN_PLAY
         if (
           useAppStore.getState().autoVarEnabled &&
+          inPlayRef.current &&
           !savingLockRef.current &&
-          uiTickRef.current % 30 === 0 &&
-          rallySamplesRef.current.length >= 16 &&
           performance.now() - autoVarCooldownRef.current > 2200
         ) {
-          const samples = rallySamplesRef.current;
-          const contacts = analyzeContacts(samples, rallyBatsRef.current, []);
-          const durSec = (samples[samples.length - 1].t - recStartMsRef.current) / 1000;
-          const detected = analyzeRallyEvents(samples, rallyBatsRef.current, rallyBouncesRef.current, contacts, Math.max(2, durSec));
-          if (detected.length > 0 && detected[0].verdict !== 'MISSED_RETURN') {
-            autoVarCooldownRef.current = performance.now();
-            void commitLivePoint('OUT', detected[0]);
+          const nowTs = performance.now();
+          const idleMs = lastMovingAtRef.current > 0 ? nowTs - lastMovingAtRef.current : 0;
+
+          if (uiTickRef.current % 20 === 0 && rallySamplesRef.current.length >= 12) {
+            const samples = rallySamplesRef.current;
+            const contacts = analyzeContacts(samples, rallyBatsRef.current, []);
+            const durSec = Math.max(2, (samples[samples.length - 1].t - recStartMsRef.current) / 1000);
+            const detected = analyzeRallyEvents(
+              samples,
+              rallyBatsRef.current,
+              rallyBouncesRef.current,
+              contacts,
+              durSec,
+            );
+            if (detected.length > 0 && detected[0].verdict !== 'MISSED_RETURN') {
+              autoVarCooldownRef.current = nowTs;
+              void commitLivePoint('OUT', detected[0]);
+              return;
+            }
+          }
+
+          // Clean point end: rally had >= 1 bounce and no moving ball for 1.4s
+          if (rallyBouncesRef.current.length >= 1 && idleMs >= 1400) {
+            autoVarCooldownRef.current = nowTs;
+            void commitLivePoint('SCORE');
           }
         }
       }
@@ -592,15 +645,18 @@ export function ReplayDashboard() {
     };
   }, [remoteStream]);
 
-  // Periodically recycle idle MediaRecorder every 25s so clips stay compact in IndexedDB
+  // Periodically recycle idle MediaRecorder every 12s so clips start right before play
   useEffect(() => {
     if (!remoteStream) return;
     const id = window.setInterval(() => {
       const ageMs = performance.now() - recStartMsRef.current;
-      if (ageMs > 25_000 && rallySamplesRef.current.length < 4 && !savingLockRef.current) {
+      if (!inPlayRef.current && ageMs > 12_000 && !savingLockRef.current) {
+        rallySamplesRef.current = [];
+        rallyBatsRef.current = [];
+        rallyBouncesRef.current = [];
         startRallyRecorder(remoteStream);
       }
-    }, 5000);
+    }, 3000);
     return () => window.clearInterval(id);
   }, [remoteStream, startRallyRecorder]);
 
@@ -764,6 +820,36 @@ export function ReplayDashboard() {
     if (parsed) importCalibrationPreset(parsed);
   };
 
+  const handleAutoDetectTable = useCallback(() => {
+    const vid = remoteStream ? remoteVideoRef.current : offlineVideoRef.current;
+    if (!vid || vid.readyState < 2) {
+      showNotice('Start phone camera or import a video first to auto-detect table.');
+      return;
+    }
+    const c = document.createElement('canvas');
+    c.width = PROC_WIDTH;
+    c.height = PROC_HEIGHT;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    ctx.drawImage(vid, 0, 0, PROC_WIDTH, PROC_HEIGHT);
+    const img = ctx.getImageData(0, 0, PROC_WIDTH, PROC_HEIGHT);
+    const detected = autoDetectTableCorners(img.data, PROC_WIDTH, PROC_HEIGHT);
+    if (!detected) {
+      showNotice('Could not auto-detect tabletop — use Tap 4 Corners instead.');
+      return;
+    }
+    updateCalibration({
+      ...calibration,
+      corners: detected.corners,
+      roiPolygon: expandQuadToRoi(detected.corners, 0.08),
+      netTop: undefined,
+    });
+    setEditMode('corners');
+    showNotice(
+      `Table auto-detected (${Math.round(detected.coverage * 100)}% frame) — fine-tune corners or NET if needed.`,
+    );
+  }, [remoteStream, calibration, updateCalibration, showNotice]);
+
   const handleLoadDemoRallies = async () => {
     try {
       const res = await fetch(`${import.meta.env.BASE_URL}demo-rallies.json`);
@@ -883,17 +969,35 @@ export function ReplayDashboard() {
         </div>
 
         <div className="flex items-center gap-1.5">
+          {/* Compact Tablet View Switcher */}
+          <div className="inline-flex rounded-lg bg-slate-900 border border-slate-800 p-0.5">
+            <button
+              onClick={() => setActiveTab('live')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition ${
+                activeTab === 'live'
+                  ? 'bg-cyan-400 text-slate-950'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Live
+            </button>
+            <button
+              onClick={() => setActiveTab('replays')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition ${
+                activeTab === 'replays'
+                  ? 'bg-cyan-400 text-slate-950'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Replays ({varEvents.length})
+            </button>
+          </div>
+
           {remoteStream && (
-            <div className="hidden lg:flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[10px] font-mono-tabular text-slate-300">
+            <div className="hidden xl:flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[10px] font-mono-tabular text-slate-300">
               <span>CV {workerFps}fps</span>
               <span className="text-slate-600">|</span>
               <span>{workerProcMs.toFixed(1)}ms</span>
-              {remoteStatus && (
-                <>
-                  <span className="text-slate-600">|</span>
-                  <span className="text-cyan-300">{remoteStatus.width}×{remoteStatus.height}@{remoteStatus.fps}</span>
-                </>
-              )}
             </div>
           )}
 
@@ -904,47 +1008,69 @@ export function ReplayDashboard() {
                 ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                 : 'bg-slate-900 border-slate-700 text-slate-400'
             }`}
-            title="Auto-save replay clip when rally engine detects a point ending"
+            title="Auto-save replay clip when rally ends"
           >
             Auto-VAR
           </button>
 
           <button
             onClick={() => videoInputRef.current?.click()}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:border-cyan-400 text-xs font-semibold text-slate-200 inline-flex items-center gap-1"
+            className="px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:border-cyan-400 text-xs font-semibold text-slate-200 inline-flex items-center gap-1"
             title="Import MP4/WebM clip for offline analysis"
           >
             <Upload className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="hidden sm:inline">Import</span>
           </button>
 
           <button
             onClick={() => void handleLoadDemoRallies()}
-            className="px-2.5 py-1.5 rounded-lg bg-violet-500/20 border border-violet-400/50 text-violet-200 text-xs font-semibold inline-flex items-center gap-1"
+            className="px-2 py-1.5 rounded-lg bg-violet-500/20 border border-violet-400/50 text-violet-200 text-xs font-semibold inline-flex items-center gap-1"
+            title="Load 4 demo rallies"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Demos</span>
           </button>
         </div>
       </header>
 
-      <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5 flex flex-col gap-5">
+      <main className="flex-1 max-w-[1600px] w-full mx-auto p-2.5 sm:p-4 flex flex-col gap-3">
+        {autoNotice && (
+          <div className="px-3.5 py-2 rounded-xl bg-cyan-500/15 border border-cyan-400/40 text-xs font-semibold text-cyan-200 flex items-center justify-between gap-2">
+            <span>{autoNotice}</span>
+            <button onClick={() => setAutoNotice(null)} className="text-cyan-300 hover:text-white">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Live Phone Camera + Calibration + Point Trigger + Persisted Heatmap */}
-        <section className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <section className={`${activeTab === 'live' ? 'grid' : 'hidden'} grid-cols-1 lg:grid-cols-12 gap-3`}>
           {/* Phone Stream & Calibration Panel */}
-          <div className="xl:col-span-8 rounded-2xl border border-slate-800 bg-slate-900/50 overflow-hidden flex flex-col">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-800 bg-slate-900/80">
+          <div className="lg:col-span-8 rounded-2xl border border-slate-800 bg-slate-900/50 overflow-hidden flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-2 border-b border-slate-800 bg-slate-900/80">
               <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
                 <Camera className="w-3.5 h-3.5 text-cyan-400" />
-                <span>{remoteStream ? 'Live Phone Camera' : clipName || 'Camera & Calibration'}</span>
+                <span>{remoteStream ? 'Live Camera' : clipName || 'Camera'}</span>
+                {inPlayActive && remoteStream && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/20 border border-rose-400/60 text-[10px] font-bold text-rose-200">
+                    <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse" />
+                    IN PLAY • REC
+                  </span>
+                )}
                 {calibrationValid && solvedElevationDeg !== null && (
                   <span className="text-[10px] font-mono-tabular px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300">
-                    {activeCameraMode === 'side3d' ? 'Side-View 3D' : 'Overhead'} • {Math.round(solvedElevationDeg)}°
+                    {activeCameraMode === 'side3d' ? 'Side 3D' : 'Overhead'} • {Math.round(solvedElevationDeg)}°
                   </span>
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  onClick={handleAutoDetectTable}
+                  className="px-2 py-1 rounded-lg border border-emerald-400/60 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 text-[11px] font-bold inline-flex items-center gap-1"
+                  title="Auto-detect ITTF blue/green tabletop corners"
+                >
+                  <Scan className="w-3 h-3" />
+                  Auto-Detect
+                </button>
                 <button
                   onClick={() => {
                     if (tapStep !== null) {
@@ -956,7 +1082,7 @@ export function ReplayDashboard() {
                       setTapStep(0);
                     }
                   }}
-                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 ${
+                  className={`px-2 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 ${
                     tapStep !== null
                       ? 'bg-amber-400 text-slate-950 border-amber-300'
                       : 'bg-cyan-400/20 border-cyan-400/60 text-cyan-200'
@@ -994,21 +1120,10 @@ export function ReplayDashboard() {
                   ROI
                 </button>
                 <button
-                  onClick={() =>
-                    updateCalibration({
-                      ...calibration,
-                      roiPolygon: expandQuadToRoi(calibration.corners, 0.08),
-                    })
-                  }
-                  className="px-2 py-1 rounded-lg border border-slate-700 bg-slate-950 text-[10px] text-slate-300"
-                >
-                  Auto-ROI
-                </button>
-                <button
                   onClick={() => setShowRoiMask((v) => !v)}
                   className="px-2 py-1 rounded-lg border border-slate-700 bg-slate-950 text-[10px] text-slate-300"
                 >
-                  {showRoiMask ? 'Hide Mask' : 'Show Mask'}
+                  {showRoiMask ? 'Hide ROI' : 'Show ROI'}
                 </button>
               </div>
             </div>
@@ -1016,7 +1131,7 @@ export function ReplayDashboard() {
             <div
               ref={calContainerRef}
               onPointerDown={handleContainerPointerDown}
-              className={`relative aspect-video w-full bg-slate-950 overflow-hidden select-none ${
+              className={`relative aspect-video max-h-[54vh] w-full bg-slate-950 overflow-hidden select-none ${
                 tapStep !== null || editMode === 'roi' ? 'cursor-crosshair touch-none' : ''
               }`}
             >
@@ -1034,6 +1149,7 @@ export function ReplayDashboard() {
               {/* Imported Offline Video (when no live phone stream) */}
               {!remoteStream && clipUrl && (
                 <video
+                  ref={offlineVideoRef}
                   src={clipUrl}
                   muted
                   playsInline
@@ -1295,7 +1411,16 @@ export function ReplayDashboard() {
                   Reset BG
                 </button>
 
-                <div className="flex items-center gap-1 ml-auto flex-wrap">
+                <button
+                  onClick={() => setShowPresetDrawer((v) => !v)}
+                  className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-[10px] font-semibold text-slate-300 ml-auto"
+                >
+                  {showPresetDrawer ? 'Hide Presets' : 'Presets'}
+                </button>
+              </div>
+
+              {showPresetDrawer && (
+                <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-slate-800/70">
                   <select
                     value={calibration.id}
                     onChange={(e) => selectPreset(e.target.value)}
@@ -1311,8 +1436,8 @@ export function ReplayDashboard() {
                     type="text"
                     value={presetNameInput}
                     onChange={(e) => setPresetNameInput(e.target.value)}
-                    placeholder="Preset"
-                    className="w-20 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-[11px] text-slate-200"
+                    placeholder="Preset name"
+                    className="w-28 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-[11px] text-slate-200"
                   />
                   <button
                     onClick={() => {
@@ -1348,7 +1473,7 @@ export function ReplayDashboard() {
                     </button>
                   )}
                 </div>
-              </div>
+              )}
 
               {/* Offline Analyze Row (when imported video is loaded) */}
               {!remoteStream && clipUrl && (
@@ -1394,7 +1519,7 @@ export function ReplayDashboard() {
           </div>
 
           {/* Right Sidebar: Record SCORE/OUT Trigger + Persisted Bounce Heatmap */}
-          <aside className="xl:col-span-4 flex flex-col gap-4">
+          <aside className="lg:col-span-4 flex flex-col gap-3">
             {/* Save Recorded Clip on SCORE / OUT */}
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
               <div className="flex items-center justify-between">
@@ -1464,7 +1589,7 @@ export function ReplayDashboard() {
         </section>
 
         {/* Saved Recordings VAR Timeline (with per-item Delete + Clear All) */}
-        <section className="space-y-2">
+        <section className={`${activeTab === 'replays' ? 'flex flex-col gap-3' : 'hidden'}`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
               <Film className="w-3.5 h-3.5 text-cyan-400" />
@@ -1574,7 +1699,7 @@ export function ReplayDashboard() {
         </section>
 
         {/* Synchronized VAR Video + 3D Table Viewer */}
-        {selectedEvent && (
+        {activeTab === 'replays' && selectedEvent && (
           <VarViewer
             event={selectedEvent}
             videoUrl={replayVideoUrl}
