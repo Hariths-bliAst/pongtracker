@@ -109,3 +109,47 @@ export function getActivePreset(): TableCalibration {
   const activeId = getActivePresetId();
   return presets.find((p) => p.id === activeId) ?? presets[0] ?? DEFAULT_CALIBRATION;
 }
+
+export function exportPresetJSON(preset: TableCalibration): void {
+  const blob = new Blob([JSON.stringify(preset, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `ppv3d-calibration-${preset.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+export function parsePresetJSON(raw: string): TableCalibration | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<TableCalibration>;
+    if (
+      !parsed ||
+      typeof parsed.name !== 'string' ||
+      !Array.isArray(parsed.corners) ||
+      parsed.corners.length !== 4
+    ) {
+      return null;
+    }
+    return {
+      id: parsed.id || `imported-${Date.now()}`,
+      name: parsed.name,
+      corners: parsed.corners as TableCalibration['corners'],
+      roiPolygon: Array.isArray(parsed.roiPolygon) && parsed.roiPolygon.length >= 3
+        ? parsed.roiPolygon
+        : expandQuadToRoi(parsed.corners as TableCalibration['corners'], 0.08),
+      ballColor: parsed.ballColor === 'orange' ? 'orange' : 'white',
+      threshold: typeof parsed.threshold === 'number' ? parsed.threshold : 30,
+      netTop: parsed.netTop,
+      cameraMode: parsed.cameraMode,
+      useOnnxDetector: Boolean(parsed.useOnnxDetector),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}

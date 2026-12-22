@@ -1,6 +1,8 @@
-import type { Point2D } from '../types/telemetry';
+import type { Point2D, TrackState } from '../types/telemetry';
 
 export const MAX_OCCLUSION_FRAMES = 5;
+const STATIONARY_SPEED_CM_S = 12;
+const STATIONARY_CONFIRM_FRAMES = 4;
 
 export interface KalmanStepOutput {
   x: number;
@@ -10,20 +12,22 @@ export interface KalmanStepOutput {
   isPredicted: boolean;
   confidence: number;
   active: boolean;
+  trackState: TrackState;
 }
 
 /**
- * 2D Constant-Velocity Kalman Filter with state vector [x, y, vx, vy]^T
+ * State-aware 2D Constant-Velocity Kalman Filter [x, y, vx, vy]^T
  * operating in ITTF table coordinates (cm, cm/s).
- * Bridges up to MAX_OCCLUSION_FRAMES missed frames with isPredicted = true.
+ * Explicit states: TRACKING | OCCLUDED | STATIONARY | LOST.
+ * Pins resting balls to prevent drift instead of emitting random velocity jitter.
  */
 export class KalmanFilter2D {
   private initialized = false;
   private missedFrames = 0;
+  private lowSpeedFrames = 0;
+  private trackState: TrackState = 'LOST';
 
-  // State vector: [x, y, vx, vy]
   private s = new Float64Array(4);
-  // 4x4 covariance matrix (row-major)
   private P = new Float64Array(16);
 
   private readonly processAccelStd: number;
@@ -37,6 +41,8 @@ export class KalmanFilter2D {
   reset(): void {
     this.initialized = false;
     this.missedFrames = 0;
+    this.lowSpeedFrames = 0;
+    this.trackState = 'LOST';
     this.s.fill(0);
     this.P.fill(0);
   }
@@ -45,8 +51,15 @@ export class KalmanFilter2D {
     return this.initialized;
   }
 
+  getTrackState(): TrackState {
+    return this.trackState;
+  }
+
   getPredictedPosition(dtSec = 1 / 60): Point2D | null {
     if (!this.initialized) return null;
+    if (this.trackState === 'STATIONARY') {
+      return { x: this.s[0], y: this.s[1] };
+    }
     const dt = Math.max(0.004, Math.min(0.1, dtSec));
     return {
       x: this.s[0] + this.s[2] * dt,
@@ -54,12 +67,22 @@ export class KalmanFilter2D {
     };
   }
 
-  step(measurement: Point2D | null, dtSec: number): KalmanStepOutput {
+  step(measurement: Point2D | null, dtSec: number, isStaticAnchor = false): KalmanStepOutput {
     const dt = Math.max(0.004, Math.min(0.1, dtSec));
 
     if (!this.initialized) {
       if (!measurement) {
-        return { x: 0, y: 0, vx: 0, vy: 0, isPredicted: false, confidence: 0, active: false };
+        this.trackState = 'LOST';
+        return {
+          x: 0,
+          y: 0,
+          vx: 0,
+          vy: 0,
+          isPredicted: false,
+          confidence: 0,
+          active: false,
+          trackState: 'LOST',
+        };
       }
       this.s[0] = measurement.x;
       this.s[1] = measurement.y;
@@ -74,36 +97,56 @@ export class KalmanFilter2D {
 
       this.initialized = true;
       this.missedFrames = 0;
+      this.lowSpeedFrames = isStaticAnchor ? STATIONARY_CONFIRM_FRAMES : 0;
+      this.trackState = isStaticAnchor ? 'STATIONARY' : 'TRACKING';
       return {
         x: this.s[0],
         y: this.s[1],
         vx: 0,
         vy: 0,
         isPredicted: false,
-        confidence: 0.72,
+        confidence: isStaticAnchor ? 0.85 : 0.72,
         active: true,
+        trackState: this.trackState,
       };
     }
 
+    // If explicitly re-anchored by static appearance detector, pin ball cleanly with zero velocity
+    if (measurement && isStaticAnchor) {
+      const shift = Math.hypot(measurement.x - this.s[0], measurement.y - this.s[1]);
+      if (shift < 10) {
+        this.s[0] = this.s[0] * 0.7 + measurement.x * 0.3;
+        this.s[1] = this.s[1] * 0.7 + measurement.y * 0.3;
+        this.s[2] = 0;
+        this.s[3] = 0;
+        this.missedFrames = 0;
+        this.lowSpeedFrames = STATIONARY_CONFIRM_FRAMES;
+        this.trackState = 'STATIONARY';
+        return {
+          x: this.s[0],
+          y: this.s[1],
+          vx: 0,
+          vy: 0,
+          isPredicted: false,
+          confidence: 0.9,
+          active: true,
+          trackState: 'STATIONARY',
+        };
+      }
+    }
+
     // 1. Predict: s = F * s
-    const xPred = this.s[0] + this.s[2] * dt;
-    const yPred = this.s[1] + this.s[3] * dt;
-    const vxPred = this.s[2];
-    const vyPred = this.s[3];
+    if (this.trackState !== 'STATIONARY') {
+      this.s[0] += this.s[2] * dt;
+      this.s[1] += this.s[3] * dt;
+    }
 
-    this.s[0] = xPred;
-    this.s[1] = yPred;
-    this.s[2] = vxPred;
-    this.s[3] = vyPred;
-
-    // Predict covariance: P = F * P * F^T + Q
     const P = this.P;
     const dt2 = dt * dt;
     const dt3 = dt2 * dt;
     const dt4 = dt3 * dt;
     const q = this.processAccelStd * this.processAccelStd;
 
-    // Compute F * P
     const fp00 = P[0] + dt * P[8];
     const fp01 = P[1] + dt * P[9];
     const fp02 = P[2] + dt * P[10];
@@ -124,7 +167,6 @@ export class KalmanFilter2D {
     const fp32 = P[14];
     const fp33 = P[15];
 
-    // (F * P) * F^T + Q
     P[0] = fp00 + dt * fp02 + 0.25 * dt4 * q;
     P[1] = fp01 + dt * fp03;
     P[2] = fp02 + 0.5 * dt3 * q;
@@ -150,8 +192,18 @@ export class KalmanFilter2D {
       this.missedFrames++;
       if (this.missedFrames > MAX_OCCLUSION_FRAMES) {
         this.reset();
-        return { x: 0, y: 0, vx: 0, vy: 0, isPredicted: false, confidence: 0, active: false };
+        return {
+          x: 0,
+          y: 0,
+          vx: 0,
+          vy: 0,
+          isPredicted: false,
+          confidence: 0,
+          active: false,
+          trackState: 'LOST',
+        };
       }
+      this.trackState = 'OCCLUDED';
       const confidence = Math.max(0.15, 0.85 - this.missedFrames * 0.14);
       return {
         x: this.s[0],
@@ -161,15 +213,15 @@ export class KalmanFilter2D {
         isPredicted: true,
         confidence,
         active: true,
+        trackState: 'OCCLUDED',
       };
     }
 
-    // 3. Measurement Update (H = [[1,0,0,0],[0,1,0,0]])
+    // 3. Measurement Update
     this.missedFrames = 0;
     const innovX = measurement.x - this.s[0];
     const innovY = measurement.y - this.s[1];
 
-    // S = H*P*H^T + R (2x2)
     const s00 = P[0] + this.measNoiseVar;
     const s01 = P[1];
     const s10 = P[4];
@@ -184,14 +236,15 @@ export class KalmanFilter2D {
         isPredicted: false,
         confidence: 0.7,
         active: true,
+        trackState: 'TRACKING',
       };
     }
+
     const invS00 = s11 / detS;
     const invS01 = -s01 / detS;
     const invS10 = -s10 / detS;
     const invS11 = s00 / detS;
 
-    // K = P * H^T * S^-1 (4x2)
     const k00 = P[0] * invS00 + P[1] * invS10;
     const k01 = P[0] * invS01 + P[1] * invS11;
     const k10 = P[4] * invS00 + P[5] * invS10;
@@ -201,13 +254,11 @@ export class KalmanFilter2D {
     const k30 = P[12] * invS00 + P[13] * invS10;
     const k31 = P[12] * invS01 + P[13] * invS11;
 
-    // Update state: s = s + K * innov
     this.s[0] += k00 * innovX + k01 * innovY;
     this.s[1] += k10 * innovX + k11 * innovY;
     this.s[2] += k20 * innovX + k21 * innovY;
     this.s[3] += k30 * innovX + k31 * innovY;
 
-    // Update covariance: P = (I - K*H) * P
     const p00 = P[0], p01 = P[1], p02 = P[2], p03 = P[3];
     const p10 = P[4], p11 = P[5], p12 = P[6], p13 = P[7];
 
@@ -231,6 +282,21 @@ export class KalmanFilter2D {
     P[14] = P[14] - k30 * p02 - k31 * p12;
     P[15] = P[15] - k30 * p03 - k31 * p13;
 
+    const speed = Math.hypot(this.s[2], this.s[3]);
+    if (speed < STATIONARY_SPEED_CM_S) {
+      this.lowSpeedFrames++;
+      if (this.lowSpeedFrames >= STATIONARY_CONFIRM_FRAMES) {
+        this.trackState = 'STATIONARY';
+        this.s[2] = 0;
+        this.s[3] = 0;
+      } else {
+        this.trackState = 'TRACKING';
+      }
+    } else {
+      this.lowSpeedFrames = 0;
+      this.trackState = 'TRACKING';
+    }
+
     const innovNorm = Math.hypot(innovX, innovY);
     const confidence = Math.max(0.45, Math.min(0.99, 0.98 * Math.exp(-innovNorm / 45)));
 
@@ -242,6 +308,7 @@ export class KalmanFilter2D {
       isPredicted: false,
       confidence,
       active: true,
+      trackState: this.trackState,
     };
   }
 }

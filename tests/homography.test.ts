@@ -165,7 +165,7 @@ describe('roiMask', () => {
 });
 
 describe('kalman & occlusion bridging', () => {
-  it('tracks velocity and bridges up to MAX_OCCLUSION_FRAMES missed frames', () => {
+  it('tracks velocity, bridges occlusion, and pins STATIONARY balls', () => {
     const kf = new KalmanFilter2D();
     const dt = 1 / 60;
 
@@ -174,6 +174,7 @@ describe('kalman & occlusion bridging', () => {
       const out = kf.step({ x: 20 + i * 10, y: 76.25 }, dt);
       expect(out.active).toBe(true);
       expect(out.isPredicted).toBe(false);
+      expect(out.trackState).toBe('TRACKING');
     }
 
     // Bridge exactly MAX_OCCLUSION_FRAMES frames
@@ -181,12 +182,20 @@ describe('kalman & occlusion bridging', () => {
       const out = kf.step(null, dt);
       expect(out.active).toBe(true);
       expect(out.isPredicted).toBe(true);
+      expect(out.trackState).toBe('OCCLUDED');
       expect(out.x).toBeGreaterThan(125);
     }
 
     // Next missed frame resets filter
     const dropped = kf.step(null, dt);
     expect(dropped.active).toBe(false);
+    expect(dropped.trackState).toBe('LOST');
+
+    // Static anchor pins ball cleanly with zero velocity
+    const anchored = kf.step({ x: 100, y: 70 }, dt, true);
+    expect(anchored.trackState).toBe('STATIONARY');
+    expect(anchored.vx).toBe(0);
+    expect(anchored.vy).toBe(0);
   });
 });
 

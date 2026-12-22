@@ -1,4 +1,4 @@
-import type { RallySummary, TableCalibration } from '../types/telemetry';
+import type { TableCalibration, VarEvent } from '../types/telemetry';
 
 function triggerDownload(filename: string, content: string, mimeType: string): void {
   const blob = new Blob([content], { type: mimeType });
@@ -24,59 +24,65 @@ function csvCell(value: string | number | boolean): string {
   return s;
 }
 
-export function exportSessionJSON(
-  summaries: readonly RallySummary[],
+export function exportVarEventsJSON(
+  events: readonly VarEvent[],
   calibration: TableCalibration,
 ): void {
   const payload = {
-    app: 'PingPong Vision 3D',
+    app: 'PingPong Vision 3D — Offline VAR & Bat-Contact Edition',
     exportedAt: new Date().toISOString(),
     calibration,
-    rallyCount: summaries.length,
-    rallies: summaries,
+    eventCount: events.length,
+    events,
   };
   triggerDownload(
-    `pingpong-session-${dateStamp()}.json`,
+    `pong-var-session-${dateStamp()}.json`,
     JSON.stringify(payload, null, 2),
     'application/json;charset=utf-8',
   );
 }
 
-export function exportSessionCSV(summaries: readonly RallySummary[]): void {
+export function exportVarEventsCSV(events: readonly VarEvent[]): void {
   const headers = [
-    'rally_id',
-    'ended_at',
-    'outcome',
-    'duration_sec',
-    'shot_count',
+    'point_number',
+    'event_id',
+    'verdict',
+    'manual_override',
+    'winner_side',
+    'hit_confirmed',
+    'min_bat_dist_px',
+    'review_suggested',
+    'distance_out_cm',
+    'clip_start_sec',
+    'clip_end_sec',
     'peak_speed_kmh',
     'avg_speed_kmh',
-    'bounce_id',
-    'bounce_t_ms',
-    'table_x_cm',
-    'table_y_cm',
-    'in_bounds',
-    'side',
-    'bounce_speed_kmh',
+    'shot_count',
+    'bounce_table_x_cm',
+    'bounce_table_y_cm',
+    'bounce_in_bounds',
   ];
 
   const rows: string[] = [headers.join(',')];
 
-  for (const r of summaries) {
-    if (r.bounces.length === 0) {
+  for (const ev of events) {
+    if (ev.bounces.length === 0) {
       rows.push(
         [
-          r.id,
-          r.endedAt,
-          r.outcome,
-          r.durationSec,
-          r.shotCount,
-          r.peakSpeedKmh,
-          r.avgSpeedKmh,
-          '',
-          '',
-          '',
-          '',
+          ev.pointNumber,
+          ev.id,
+          ev.verdict,
+          ev.manualOverride ?? '',
+          ev.winnerSide ?? '',
+          ev.hitConfirmed,
+          ev.minBatDistPx,
+          ev.reviewSuggested,
+          ev.distanceOutCm,
+          ev.clipStartSec,
+          ev.clipEndSec,
+          ev.peakSpeedKmh,
+          ev.avgSpeedKmh,
+          ev.shotCount,
           '',
           '',
           '',
@@ -87,23 +93,26 @@ export function exportSessionCSV(summaries: readonly RallySummary[]): void {
       continue;
     }
 
-    for (const b of r.bounces) {
+    for (const b of ev.bounces) {
       rows.push(
         [
-          r.id,
-          r.endedAt,
-          r.outcome,
-          r.durationSec,
-          r.shotCount,
-          r.peakSpeedKmh,
-          r.avgSpeedKmh,
-          b.id,
-          b.t.toFixed(1),
+          ev.pointNumber,
+          ev.id,
+          ev.verdict,
+          ev.manualOverride ?? '',
+          ev.winnerSide ?? '',
+          ev.hitConfirmed,
+          ev.minBatDistPx,
+          ev.reviewSuggested,
+          ev.distanceOutCm,
+          ev.clipStartSec,
+          ev.clipEndSec,
+          ev.peakSpeedKmh,
+          ev.avgSpeedKmh,
+          ev.shotCount,
           b.tableX.toFixed(2),
           b.tableY.toFixed(2),
           b.inBounds,
-          b.side,
-          b.speedKmh.toFixed(1),
         ]
           .map(csvCell)
           .join(','),
@@ -112,7 +121,7 @@ export function exportSessionCSV(summaries: readonly RallySummary[]): void {
   }
 
   triggerDownload(
-    `pingpong-session-${dateStamp()}.csv`,
+    `pong-var-session-${dateStamp()}.csv`,
     rows.join('\n'),
     'text/csv;charset=utf-8',
   );

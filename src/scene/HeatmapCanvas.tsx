@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { BounceEvent } from '../types/telemetry';
 import { NET_X_CM, TABLE_LENGTH_CM, TABLE_WIDTH_CM } from './tableGeometry';
 
@@ -12,6 +12,19 @@ const PAD_Y_CM = 20;
 
 export function HeatmapCanvas({ bounces, className = '' }: HeatmapCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [sideFilter, setSideFilter] = useState<'all' | 'far' | 'near'>('all');
+  const [verdictFilter, setVerdictFilter] = useState<'all' | 'in' | 'out'>('all');
+
+  const filtered = useMemo(
+    () =>
+      bounces.filter((b) => {
+        if (sideFilter !== 'all' && b.side !== sideFilter) return false;
+        if (verdictFilter === 'in' && !b.inBounds) return false;
+        if (verdictFilter === 'out' && b.inBounds) return false;
+        return true;
+      }),
+    [bounces, sideFilter, verdictFilter],
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -32,7 +45,6 @@ export function HeatmapCanvas({ bounces, className = '' }: HeatmapCanvasProps) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    // Outer apron background
     ctx.fillStyle = '#020617';
     ctx.fillRect(0, 0, w, h);
 
@@ -49,7 +61,6 @@ export function HeatmapCanvas({ bounces, className = '' }: HeatmapCanvasProps) {
       y: offsetY + (ty + PAD_Y_CM) * scale,
     });
 
-    // Playing surface rectangle
     const tl = toPx(0, 0);
     const tw = TABLE_LENGTH_CM * scale;
     const th = TABLE_WIDTH_CM * scale;
@@ -57,7 +68,7 @@ export function HeatmapCanvas({ bounces, className = '' }: HeatmapCanvasProps) {
     ctx.fillStyle = '#0c2f59';
     ctx.fillRect(tl.x, tl.y, tw, th);
 
-    // Subtle zone guides (short / mid / deep lines at 45cm / 90cm from net)
+    // Subtle zone guides
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
@@ -71,7 +82,6 @@ export function HeatmapCanvas({ bounces, className = '' }: HeatmapCanvasProps) {
     }
     ctx.setLineDash([]);
 
-    // White border + center line
     ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
     ctx.lineWidth = 2;
     ctx.strokeRect(tl.x, tl.y, tw, th);
@@ -85,7 +95,6 @@ export function HeatmapCanvas({ bounces, className = '' }: HeatmapCanvasProps) {
     ctx.lineTo(clB.x, clB.y);
     ctx.stroke();
 
-    // Net line
     const netTop = toPx(NET_X_CM, -8);
     const netBot = toPx(NET_X_CM, TABLE_WIDTH_CM + 8);
     ctx.strokeStyle = '#38bdf8';
@@ -95,15 +104,13 @@ export function HeatmapCanvas({ bounces, className = '' }: HeatmapCanvasProps) {
     ctx.lineTo(netBot.x, netBot.y);
     ctx.stroke();
 
-    // Labels
     ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
     ctx.font = '600 9px ui-monospace, monospace';
     ctx.fillText('FAR', tl.x + 6, tl.y + 12);
     ctx.fillText('NEAR', tl.x + tw - 30, tl.y + 12);
 
-    // Gaussian heat blobs
     ctx.save();
-    for (const b of bounces) {
+    for (const b of filtered) {
       const pt = toPx(b.tableX, b.tableY);
       const radius = 26 * scale;
       const grad = ctx.createRadialGradient(pt.x, pt.y, 1, pt.x, pt.y, radius);
@@ -123,11 +130,10 @@ export function HeatmapCanvas({ bounces, className = '' }: HeatmapCanvasProps) {
     }
     ctx.restore();
 
-    // Crisp bounce markers
-    for (let i = 0; i < bounces.length; i++) {
-      const b = bounces[i];
+    for (let i = 0; i < filtered.length; i++) {
+      const b = filtered[i];
       const pt = toPx(b.tableX, b.tableY);
-      const isLatest = i === bounces.length - 1;
+      const isLatest = i === filtered.length - 1;
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, isLatest ? 5 : 3.2, 0, Math.PI * 2);
       ctx.fillStyle = b.inBounds ? '#10b981' : '#f43f5e';
@@ -136,23 +142,59 @@ export function HeatmapCanvas({ bounces, className = '' }: HeatmapCanvasProps) {
       ctx.strokeStyle = '#f8fafc';
       ctx.stroke();
     }
-  }, [bounces]);
+  }, [filtered]);
 
-  const total = bounces.length;
-  const inCount = bounces.filter((b) => b.inBounds).length;
-  const nearCount = bounces.filter((b) => b.side === 'near').length;
+  const total = filtered.length;
+  const inCount = filtered.filter((b) => b.inBounds).length;
+  const nearCount = filtered.filter((b) => b.side === 'near').length;
   const inPct = total > 0 ? Math.round((inCount / total) * 100) : 0;
   const nearPct = total > 0 ? Math.round((nearCount / total) * 100) : 0;
   const farPct = total > 0 ? 100 - nearPct : 0;
 
   return (
     <div className={`flex flex-col gap-2 ${className}`}>
+      {/* Side & Verdict Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex items-center gap-1">
+          {(['all', 'far', 'near'] as const).map((s) => (
+            <button
+              key={s}
+              onClick={() => setSideFilter(s)}
+              className={`px-2 py-0.5 rounded text-[9px] font-bold uppercase border ${
+                sideFilter === s
+                  ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-300'
+                  : 'bg-slate-950 border-slate-800 text-slate-400'
+              }`}
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-1">
+          {(['all', 'in', 'out'] as const).map((v) => (
+            <button
+              key={v}
+              onClick={() => setVerdictFilter(v)}
+              className={`px-2 py-0.5 rounded text-[9px] font-bold uppercase border ${
+                verdictFilter === v
+                  ? v === 'out'
+                    ? 'bg-rose-500/20 border-rose-400/60 text-rose-300'
+                    : 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                  : 'bg-slate-950 border-slate-800 text-slate-400'
+              }`}
+            >
+              {v}
+            </button>
+          ))}
+        </div>
+      </div>
+
       <div className="relative w-full aspect-[16/9] rounded-lg border border-slate-800 overflow-hidden bg-slate-950">
         <canvas ref={canvasRef} className="w-full h-full block" />
         {total === 0 && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
             <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500 bg-slate-950/75 px-2.5 py-1 rounded-full border border-slate-800">
-              Awaiting Bounces
+              No Matching Bounces
             </span>
           </div>
         )}

@@ -1,6 +1,18 @@
 import { BALL_RADIUS_CM, NET_HEIGHT_CM, NET_X_CM } from '../scene/tableGeometry';
-import type { BallSample, BounceEvent, RallySummary } from '../types/telemetry';
+import type { BallSample, BounceEvent } from '../types/telemetry';
 import { isPointInTableBounds } from './homography';
+
+export interface RallySummary {
+  id: string;
+  endedAt: string;
+  outcome: 'SCORE' | 'OUT';
+  durationSec: number;
+  shotCount: number;
+  peakSpeedKmh: number;
+  avgSpeedKmh: number;
+  lastShotSamples: BallSample[];
+  bounces: BounceEvent[];
+}
 
 /**
  * Converts table-plane velocity (cm/s) to km/h.
