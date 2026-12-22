@@ -7,15 +7,21 @@ import {
   useRef,
   useState,
 } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import QRCode from 'qrcode';
 import {
   Activity,
   ArrowLeft,
+  Camera,
   CheckCircle2,
   Crosshair,
   Download,
   Film,
+  Flag,
   Play,
+  QrCode,
+  RefreshCw,
+  RotateCcw,
   Save,
   Sliders,
   Sparkles,
@@ -23,13 +29,19 @@ import {
   Undo2,
   Upload,
   Video,
+  Wifi,
+  X,
   XCircle,
 } from 'lucide-react';
 import { useAppStore } from '../app/store';
 import { extractAndAnalyzeClip } from '../capture/frameExtractor';
 import { projectTable3D, solveCameraPose3D } from '../cv/camera3d';
+import { analyzeContacts, evaluateRallyContacts } from '../cv/contactEngine';
 import { validateCorners } from '../cv/homography';
+import { analyzeRallyEvents } from '../cv/rallyEngine';
 import { expandQuadToRoi } from '../cv/roiMask';
+import { computeDynamicVarWindow } from '../replay/varClipper';
+import { loadVarVideoBlob } from '../replay/varStore';
 import { HeatmapCanvas } from '../scene/HeatmapCanvas';
 import {
   CENTER_Y_CM,
@@ -42,10 +54,16 @@ import { VarViewer } from '../scene/VarViewer';
 import { exportVarEventsCSV, exportVarEventsJSON } from '../storage/exporter';
 import { exportPresetJSON, parsePresetJSON } from '../storage/presets';
 import {
+  type BallSample,
+  type BatSample,
+  type BounceEvent,
   type DemoRalliesFixture,
   formatVerdictLabel,
+  type LiveWorkerOutMessage,
   type Point2D,
+  type VarEvent,
 } from '../types/telemetry';
+import { DashboardPeerHost, normalizeRoomCode } from '../webrtc/peerClient';
 
 const CORNER_LABELS = ['TL', 'TR', 'BR', 'BL'];
 const CORNER_PROMPTS = [
@@ -55,8 +73,46 @@ const CORNER_PROMPTS = [
   'Step 4/4: Tap NEAR-LEFT corner (BL)',
 ];
 
+function pickSupportedRecorderMime(): string {
+  const list = [
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+    'video/mp4',
+  ];
+  for (const m of list) {
+    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) return m;
+  }
+  return '';
+}
+
 export function ReplayDashboard() {
+  const [searchParams] = useSearchParams();
+  const roomParam = searchParams.get('room');
+
   const {
+    roomCode,
+    setRoomCode,
+    connectionState,
+    connectionMessage,
+    setConnectionState,
+    rttMs,
+    setRttMs,
+    remoteStatus,
+    setRemoteStatus,
+    autoVarEnabled,
+    setAutoVarEnabled,
+    liveSample,
+    liveCandidate,
+    workerFps,
+    workerProcMs,
+    livePeakSpeedKmh,
+    liveShotCount,
+    setLiveSnapshot,
+    heatmapBounces,
+    addHeatmapBounce,
+    addHeatmapBounces,
+    resetHeatmap,
     calibration,
     presets,
     calibrationValid,
@@ -83,8 +139,10 @@ export function ReplayDashboard() {
     hydrateVarStore,
     setVarEvents,
     appendVarEvents,
+    saveRecordedVarEvent,
     selectVarEvent,
     overrideEventVerdict,
+    deleteVarEvent,
     clearVarEvents,
   } = useAppStore();
 
@@ -95,12 +153,40 @@ export function ReplayDashboard() {
   const [presetNameInput, setPresetNameInput] = useState('');
   const [dragTarget, setDragTarget] = useState<{ kind: 'corner' | 'roi' | 'net'; idx: number } | null>(null);
 
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [qrUrl, setQrUrl] = useState('');
+  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [replayVideoUrl, setReplayVideoUrl] = useState<string | null>(null);
+  const [savingPoint, setSavingPoint] = useState(false);
+
   const calContainerRef = useRef<HTMLDivElement | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const presetInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Hydrate IndexedDB on mount
+  const hostRef = useRef<DashboardPeerHost | null>(null);
+  const liveWorkerRef = useRef<Worker | null>(null);
+  const workerBusyRef = useRef(false);
+  const uiTickRef = useRef(0);
+
+  // Active rally telemetry + MediaRecorder refs
+  const rallyStartMsRef = useRef<number>(performance.now());
+  const rallySamplesRef = useRef<BallSample[]>([]);
+  const rallyBatsRef = useRef<BatSample[]>([]);
+  const rallyBouncesRef = useRef<BounceEvent[]>([]);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recChunksRef = useRef<Blob[]>([]);
+  const recStartMsRef = useRef<number>(0);
+  const autoVarCooldownRef = useRef<number>(0);
+  const savingLockRef = useRef(false);
+
+  // Sync URL ?room= into store
+  useEffect(() => {
+    if (roomParam) setRoomCode(normalizeRoomCode(roomParam));
+  }, [roomParam, setRoomCode]);
+
+  // Hydrate IndexedDB VAR events on mount
   useEffect(() => {
     void hydrateVarStore();
   }, [hydrateVarStore]);
@@ -109,7 +195,458 @@ export function ReplayDashboard() {
   useEffect(() => {
     const check = validateCorners(calibration.corners);
     setCalibrationStatus(check.valid, check.reason ?? null);
-  }, [calibration.corners, setCalibrationStatus]);
+    liveWorkerRef.current?.postMessage({ type: 'UPDATE_CALIBRATION', calibration });
+  }, [calibration, setCalibrationStatus]);
+
+  // Generate QR pairing code pointing directly to /camera?room=...
+  const cameraPairUrl = useMemo(() => {
+    const base = window.location.href.split('#')[0];
+    return `${base}#/camera?room=${encodeURIComponent(roomCode)}`;
+  }, [roomCode]);
+
+  useEffect(() => {
+    if (!showQrModal) return;
+    QRCode.toDataURL(cameraPairUrl, {
+      width: 240,
+      margin: 1,
+      color: { dark: '#020617', light: '#f8fafc' },
+    })
+      .then(setQrUrl)
+      .catch(() => undefined);
+  }, [showQrModal, cameraPairUrl]);
+
+  // Start a clean MediaRecorder on the live phone MediaStream
+  const startRallyRecorder = useCallback((stream: MediaStream) => {
+    if (typeof MediaRecorder === 'undefined') return;
+    try {
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        recorderRef.current.onstop = null;
+        recorderRef.current.stop();
+      }
+    } catch {
+      // ignore
+    }
+
+    recChunksRef.current = [];
+    recStartMsRef.current = performance.now();
+    rallyStartMsRef.current = performance.now();
+
+    try {
+      const mime = pickSupportedRecorderMime();
+      const rec = mime
+        ? new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 3_500_000 })
+        : new MediaRecorder(stream);
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recChunksRef.current.push(ev.data);
+      };
+      rec.start(250);
+      recorderRef.current = rec;
+    } catch {
+      recorderRef.current = null;
+    }
+  }, []);
+
+  // Harvest current rally MediaRecorder Blob and restart cleanly for next point
+  const harvestRallyVideoBlob = useCallback(
+    (stream: MediaStream | null): Promise<Blob | null> =>
+      new Promise((resolve) => {
+        const rec = recorderRef.current;
+        if (!rec || rec.state === 'inactive') {
+          if (stream) startRallyRecorder(stream);
+          resolve(null);
+          return;
+        }
+        const capturedType = rec.mimeType || 'video/webm';
+        const timeout = window.setTimeout(() => {
+          if (stream) startRallyRecorder(stream);
+          resolve(null);
+        }, 1200);
+        rec.onstop = () => {
+          window.clearTimeout(timeout);
+          const blob =
+            recChunksRef.current.length > 0
+              ? new Blob(recChunksRef.current, { type: capturedType })
+              : null;
+          if (stream) startRallyRecorder(stream);
+          resolve(blob);
+        };
+        try {
+          rec.stop();
+        } catch {
+          window.clearTimeout(timeout);
+          if (stream) startRallyRecorder(stream);
+          resolve(null);
+        }
+      }),
+    [startRallyRecorder],
+  );
+
+  // Save current live rally (from SCORE / OUT trigger or Auto-VAR) into local IndexedDB
+  const commitLivePoint = useCallback(
+    async (outcome: 'SCORE' | 'OUT', autoDetectedEvent?: VarEvent) => {
+      if (savingLockRef.current) return;
+      savingLockRef.current = true;
+      setSavingPoint(true);
+
+      try {
+        const rawSamples = [...rallySamplesRef.current];
+        const rawBats = [...rallyBatsRef.current];
+        const rawBounces = [...rallyBouncesRef.current];
+        const recStart = recStartMsRef.current || rallyStartMsRef.current;
+
+        // Clear live rally buffers immediately so next rally starts clean
+        rallySamplesRef.current = [];
+        rallyBatsRef.current = [];
+        rallyBouncesRef.current = [];
+        liveWorkerRef.current?.postMessage({ type: 'RESET' });
+        setLiveSnapshot({ liveSample: null, liveCandidate: null, livePeakSpeedKmh: 0, liveShotCount: 0 });
+
+        const videoBlob = await harvestRallyVideoBlob(remoteStream);
+
+        let varEvent: VarEvent;
+        if (autoDetectedEvent) {
+          varEvent = {
+            ...autoDetectedEvent,
+            id: `var-live-${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`,
+            pointNumber: useAppStore.getState().varEvents.length + 1,
+            createdAt: new Date().toISOString(),
+            samples: autoDetectedEvent.samples.map((s) => ({ ...s, t: Math.max(0, s.t - recStart) })),
+            batSamples: autoDetectedEvent.batSamples.map((b) => ({ ...b, t: Math.max(0, b.t - recStart) })),
+            bounces: autoDetectedEvent.bounces.map((b) => ({ ...b, t: Math.max(0, b.t - recStart) })),
+            contacts: autoDetectedEvent.contacts.map((c) => ({ ...c, t: Math.max(0, c.t - recStart) })),
+          };
+        } else {
+          // Shift timestamps relative to recorded video start (0..durationSec)
+          const relSamples = rawSamples.map((s) => ({ ...s, t: Math.max(0, s.t - recStart) }));
+          const relBats = rawBats.map((b) => ({ ...b, t: Math.max(0, b.t - recStart) }));
+          const relBounces = rawBounces.map((b) => ({ ...b, t: Math.max(0, b.t - recStart) }));
+          const contacts = analyzeContacts(relSamples, relBats, []);
+          const contactEval = evaluateRallyContacts(contacts);
+          const endSec =
+            relSamples.length > 0
+              ? relSamples[relSamples.length - 1].t / 1000
+              : Math.max(1.5, (performance.now() - recStart) / 1000);
+          const originSec =
+            contacts.length > 0
+              ? contacts[Math.max(0, contacts.length - 1)].t / 1000
+              : relBounces.length > 1
+                ? relBounces[relBounces.length - 2].t / 1000
+                : Math.max(0, endSec - 1.5);
+          const win = computeDynamicVarWindow(endSec, originSec, null, endSec, endSec + 0.6);
+
+          let peak = 0;
+          let sum = 0;
+          let count = 0;
+          for (const s of relSamples) {
+            if (s.speedKmh > peak) peak = s.speedKmh;
+            if (s.speedKmh > 1) {
+              sum += s.speedKmh;
+              count++;
+            }
+          }
+
+          const lastBounce = relBounces[relBounces.length - 1];
+          const outCm = lastBounce?.distanceFromLineCm && lastBounce.distanceFromLineCm > 0
+            ? lastBounce.distanceFromLineCm
+            : 0;
+
+          varEvent = {
+            id: `var-live-${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`,
+            pointNumber: useAppStore.getState().varEvents.length + 1,
+            createdAt: new Date().toISOString(),
+            verdict: outcome === 'SCORE' ? 'MISSED_RETURN' : outCm > 0 ? 'OUT_LONG' : 'NET_FAULT',
+            winnerSide: lastBounce ? (lastBounce.side === 'near' ? 'far' : 'near') : 'near',
+            hitConfirmed: contactEval.hitConfirmed,
+            minBatDistPx: contactEval.minBatDistPx,
+            reviewSuggested: relSamples.length < 6,
+            distanceOutCm: outCm,
+            peakSpeedKmh: Number(peak.toFixed(1)),
+            avgSpeedKmh: count > 0 ? Number((sum / count).toFixed(1)) : 0,
+            shotCount: Math.max(1, relBounces.length),
+            clipStartSec: win.clipStartSec,
+            clipEndSec: win.clipEndSec,
+            bookmarks: win.bookmarks,
+            samples: relSamples,
+            batSamples: relBats,
+            bounces: relBounces,
+            contacts,
+          };
+        }
+
+        await saveRecordedVarEvent(varEvent, videoBlob);
+      } finally {
+        savingLockRef.current = false;
+        setSavingPoint(false);
+      }
+    },
+    [harvestRallyVideoBlob, remoteStream, saveRecordedVarEvent, setLiveSnapshot],
+  );
+
+  // Spawn live CV Web Worker for incoming phone camera stream
+  useEffect(() => {
+    const worker = new Worker(new URL('../cv/cv.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    liveWorkerRef.current = worker;
+
+    worker.onmessage = (e: MessageEvent<LiveWorkerOutMessage>) => {
+      const msg = e.data;
+      if (msg.type === 'READY') {
+        setCalibrationStatus(msg.validCalibration, msg.reason ?? null);
+        if (typeof msg.elevationDeg === 'number') {
+          setAnalysisState({
+            solvedElevationDeg: msg.elevationDeg,
+            activeCameraMode: msg.activeCameraMode ?? 'overhead',
+          });
+        }
+        return;
+      }
+      if (msg.type === 'TELEMETRY') {
+        workerBusyRef.current = false;
+        uiTickRef.current++;
+
+        if (msg.bats && msg.bats.length > 0) {
+          rallyBatsRef.current.push(...msg.bats);
+          if (rallyBatsRef.current.length > 360) rallyBatsRef.current.splice(0, 120);
+        }
+        if (msg.sample) {
+          rallySamplesRef.current.push(msg.sample);
+          if (rallySamplesRef.current.length > 420) rallySamplesRef.current.splice(0, 120);
+        }
+        if (msg.bounce) {
+          rallyBouncesRef.current.push(msg.bounce);
+          addHeatmapBounce(msg.bounce);
+        }
+
+        if (uiTickRef.current % 4 === 0 || msg.bounce) {
+          const curState = useAppStore.getState();
+          setLiveSnapshot({
+            liveSample: msg.sample,
+            liveCandidate: msg.candidate,
+            workerFps: msg.fps,
+            workerProcMs: msg.procMs,
+            livePeakSpeedKmh: msg.sample
+              ? Math.max(curState.livePeakSpeedKmh, Number(msg.sample.speedKmh.toFixed(1)))
+              : curState.livePeakSpeedKmh,
+            liveShotCount: msg.bounce ? curState.liveShotCount + 1 : curState.liveShotCount,
+          });
+        }
+
+        // Optional Auto-VAR point detection check (every ~30 frames)
+        if (
+          useAppStore.getState().autoVarEnabled &&
+          !savingLockRef.current &&
+          uiTickRef.current % 30 === 0 &&
+          rallySamplesRef.current.length >= 16 &&
+          performance.now() - autoVarCooldownRef.current > 2200
+        ) {
+          const samples = rallySamplesRef.current;
+          const contacts = analyzeContacts(samples, rallyBatsRef.current, []);
+          const durSec = (samples[samples.length - 1].t - recStartMsRef.current) / 1000;
+          const detected = analyzeRallyEvents(samples, rallyBatsRef.current, rallyBouncesRef.current, contacts, Math.max(2, durSec));
+          if (detected.length > 0 && detected[0].verdict !== 'MISSED_RETURN') {
+            autoVarCooldownRef.current = performance.now();
+            void commitLivePoint('OUT', detected[0]);
+          }
+        }
+      }
+    };
+
+    worker.postMessage({ type: 'INIT', calibration });
+    return () => {
+      worker.terminate();
+      liveWorkerRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Host WebRTC PeerJS room for Phone Camera (/camera)
+  useEffect(() => {
+    const host = new DashboardPeerHost(roomCode, {
+      onStateChange: (state, message) => setConnectionState(state, message),
+      onRemoteStream: (stream) => {
+        setRemoteStream(stream);
+      },
+      onControlMessage: (msg) => {
+        if (msg.type === 'status') {
+          setRemoteStatus({
+            streaming: msg.streaming,
+            width: msg.width,
+            height: msg.height,
+            fps: msg.fps,
+          });
+        }
+      },
+      onRttUpdate: (rtt) => setRttMs(rtt),
+    });
+    hostRef.current = host;
+
+    return () => {
+      host.destroy();
+      hostRef.current = null;
+    };
+  }, [roomCode, setConnectionState, setRemoteStatus, setRttMs]);
+
+  // Attach remoteStream to <video> and start rolling rally MediaRecorder
+  useEffect(() => {
+    const video = remoteVideoRef.current;
+    if (!video) return;
+    if (remoteStream) {
+      video.srcObject = remoteStream;
+      void video.play().catch(() => undefined);
+      startRallyRecorder(remoteStream);
+    } else {
+      video.srcObject = null;
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        try {
+          recorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [remoteStream, startRallyRecorder]);
+
+  // Send live detection status back to phone (~8Hz)
+  useEffect(() => {
+    if (connectionState !== 'connected') return;
+    const id = window.setInterval(() => {
+      const s = useAppStore.getState();
+      hostRef.current?.sendCommand({
+        type: 'detection',
+        detected: Boolean(s.liveCandidate || (s.liveSample && !s.liveSample.isPredicted)),
+        x: s.liveCandidate?.x ?? s.liveSample?.px,
+        y: s.liveCandidate?.y ?? s.liveSample?.py,
+        speedKmh: s.liveSample?.speedKmh,
+        confidence: s.liveSample?.confidence ?? s.liveCandidate?.circularity,
+        ballColor: s.calibration.ballColor,
+        threshold: s.calibration.threshold,
+      });
+    }, 125);
+    return () => window.clearInterval(id);
+  }, [connectionState]);
+
+  // Feed remote video frames into live CV worker via requestVideoFrameCallback
+  useEffect(() => {
+    if (!remoteStream) return;
+    const video = remoteVideoRef.current;
+    if (!video) return;
+
+    let cancelled = false;
+    let rvfcId = 0;
+    let rafId = 0;
+
+    const dispatch = (t: number) => {
+      if (cancelled || workerBusyRef.current || video.readyState < 2) return;
+      workerBusyRef.current = true;
+      createImageBitmap(video)
+        .then((bitmap) => {
+          if (cancelled || !liveWorkerRef.current) {
+            bitmap.close();
+            workerBusyRef.current = false;
+            return;
+          }
+          liveWorkerRef.current.postMessage(
+            { type: 'PROCESS_FRAME', t, bitmap, width: video.videoWidth, height: video.videoHeight },
+            [bitmap],
+          );
+        })
+        .catch(() => {
+          workerBusyRef.current = false;
+        });
+    };
+
+    const hasRvfc = 'requestVideoFrameCallback' in video;
+    if (hasRvfc) {
+      const onFrame = (now: number) => {
+        if (cancelled) return;
+        dispatch(now);
+        rvfcId = (
+          video as HTMLVideoElement & {
+            requestVideoFrameCallback: (cb: (now: number) => void) => number;
+          }
+        ).requestVideoFrameCallback(onFrame);
+      };
+      rvfcId = (
+        video as HTMLVideoElement & {
+          requestVideoFrameCallback: (cb: (now: number) => void) => number;
+        }
+      ).requestVideoFrameCallback(onFrame);
+    } else {
+      const loop = (now: number) => {
+        if (cancelled) return;
+        dispatch(now);
+        rafId = requestAnimationFrame(loop);
+      };
+      rafId = requestAnimationFrame(loop);
+    }
+
+    return () => {
+      cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (hasRvfc && 'cancelVideoFrameCallback' in video) {
+        (
+          video as HTMLVideoElement & { cancelVideoFrameCallback: (id: number) => void }
+        ).cancelVideoFrameCallback(rvfcId);
+      }
+    };
+  }, [remoteStream]);
+
+  // Periodically recycle idle MediaRecorder every 25s so clips stay compact in IndexedDB
+  useEffect(() => {
+    if (!remoteStream) return;
+    const id = window.setInterval(() => {
+      const ageMs = performance.now() - recStartMsRef.current;
+      if (ageMs > 25_000 && rallySamplesRef.current.length < 4 && !savingLockRef.current) {
+        startRallyRecorder(remoteStream);
+      }
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [remoteStream, startRallyRecorder]);
+
+  // Load saved video Blob from IndexedDB when selecting a VAR event
+  const selectedEvent = varEvents.find((e) => e.id === selectedEventId) ?? varEvents[0] ?? null;
+
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
+
+    if (!selectedEvent) {
+      setReplayVideoUrl(null);
+      return;
+    }
+
+    if (selectedEvent.hasVideoBlob) {
+      void loadVarVideoBlob(selectedEvent.id).then((blob) => {
+        if (!active) return;
+        if (blob) {
+          createdUrl = URL.createObjectURL(blob);
+          setReplayVideoUrl(createdUrl);
+        } else {
+          setReplayVideoUrl(clipUrl);
+        }
+      });
+    } else {
+      setReplayVideoUrl(clipUrl);
+    }
+
+    return () => {
+      active = false;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [selectedEvent?.id, selectedEvent?.hasVideoBlob, clipUrl]);
+
+  // Keyboard shortcuts: S = SCORE, O = OUT
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (!remoteStream) return;
+      if (e.key.toLowerCase() === 's') void commitLivePoint('SCORE');
+      if (e.key.toLowerCase() === 'o') void commitLivePoint('OUT');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [remoteStream, commitLivePoint]);
 
   const livePose3D = useMemo(() => {
     try {
@@ -234,13 +771,14 @@ export function ReplayDashboard() {
       const data = (await res.json()) as DemoRalliesFixture;
       if (Array.isArray(data.rallies) && data.rallies.length > 0) {
         setVarEvents(data.rallies, true);
+        addHeatmapBounces(data.rallies.flatMap((r) => r.bounces));
       }
     } catch {
       // ignore
     }
   };
 
-  const handleAnalyze = async () => {
+  const handleAnalyzeOffline = async () => {
     if (!clipUrl || !calibrationValid) return;
     abortRef.current?.abort();
     const ac = new AbortController();
@@ -259,12 +797,7 @@ export function ReplayDashboard() {
         calibration,
         audioSpikesSec,
         25,
-        (p) => {
-          setAnalysisState({
-            analyzeProgress: p.percent,
-            analyzeStage: p.stage,
-          });
-        },
+        (p) => setAnalysisState({ analyzeProgress: p.percent, analyzeStage: p.stage }),
         ac.signal,
       );
 
@@ -276,12 +809,16 @@ export function ReplayDashboard() {
         activeCameraMode: result.activeCameraMode,
       });
 
+      if (result.allBounces.length > 0) {
+        addHeatmapBounces(result.allBounces);
+      }
+
       if (result.events.length > 0) {
         appendVarEvents(result.events);
       } else {
         setAnalysisState({
           analyzeError:
-            'No rally trajectories confirmed. Try adjusting 4-Corners, Ball Color, or lowering Threshold.',
+            'No rally trajectories confirmed. Adjust 4-Corners, Ball Color, or lower Threshold.',
         });
       }
     } catch (err) {
@@ -292,11 +829,14 @@ export function ReplayDashboard() {
     }
   };
 
-  const selectedEvent = varEvents.find((e) => e.id === selectedEventId) ?? varEvents[0] ?? null;
-  const allBounces = useMemo(
-    () => varEvents.flatMap((ev) => ev.bounces),
-    [varEvents],
-  );
+  const connColor =
+    connectionState === 'connected'
+      ? 'text-emerald-400 border-emerald-500/40 bg-emerald-500/10'
+      : connectionState === 'waiting'
+        ? 'text-cyan-300 border-cyan-500/40 bg-cyan-500/10'
+        : connectionState === 'error'
+          ? 'text-rose-400 border-rose-500/40 bg-rose-500/10'
+          : 'text-amber-300 border-amber-500/40 bg-amber-500/10';
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
@@ -315,154 +855,88 @@ export function ReplayDashboard() {
         onChange={(e) => void handleImportPreset(e)}
       />
 
-      {/* Top Bar */}
+      {/* Top Command Bar */}
       <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/90 backdrop-blur px-3 sm:px-5 h-14 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           <Link
             to="/"
             className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-600 text-slate-300"
           >
             <ArrowLeft className="w-4 h-4" />
           </Link>
-          <Activity className="w-4 h-4 text-cyan-400 shrink-0" />
-          <span className="text-sm font-bold tracking-tight truncate">
-            Offline VAR & Replay Lab
+          <Activity className="hidden sm:block w-4 h-4 text-cyan-400 shrink-0" />
+          <span className="hidden md:inline text-sm font-bold tracking-tight truncate">
+            VAR Command Center
           </span>
+          <button
+            onClick={() => setShowQrModal(true)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 hover:border-cyan-400 text-xs font-mono-tabular font-bold text-cyan-300 shrink-0"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            {roomCode}
+          </button>
+          <div className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full border text-[10px] font-semibold uppercase tracking-wider shrink-0 ${connColor}`}>
+            <Wifi className="w-3 h-3" />
+            <span>{connectionState}</span>
+            {rttMs !== null && <span className="hidden sm:inline font-mono-tabular">• {rttMs}ms</span>}
+          </div>
         </div>
 
         <div className="flex items-center gap-1.5">
+          {remoteStream && (
+            <div className="hidden lg:flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[10px] font-mono-tabular text-slate-300">
+              <span>CV {workerFps}fps</span>
+              <span className="text-slate-600">|</span>
+              <span>{workerProcMs.toFixed(1)}ms</span>
+              {remoteStatus && (
+                <>
+                  <span className="text-slate-600">|</span>
+                  <span className="text-cyan-300">{remoteStatus.width}×{remoteStatus.height}@{remoteStatus.fps}</span>
+                </>
+              )}
+            </div>
+          )}
+
+          <button
+            onClick={() => setAutoVarEnabled(!autoVarEnabled)}
+            className={`px-2 py-1.5 rounded-lg border text-[10px] font-bold uppercase ${
+              autoVarEnabled
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                : 'bg-slate-900 border-slate-700 text-slate-400'
+            }`}
+            title="Auto-save replay clip when rally engine detects a point ending"
+          >
+            Auto-VAR
+          </button>
+
           <button
             onClick={() => videoInputRef.current?.click()}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:border-cyan-400 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5"
+            className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:border-cyan-400 text-xs font-semibold text-slate-200 inline-flex items-center gap-1"
+            title="Import MP4/WebM clip for offline analysis"
           >
             <Upload className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="hidden sm:inline">Import Video</span>
+            <span className="hidden sm:inline">Import</span>
           </button>
-          <Link
-            to="/record"
-            className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:border-cyan-400 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5"
-          >
-            <Video className="w-3.5 h-3.5 text-rose-400" />
-            <span className="hidden sm:inline">Record</span>
-          </Link>
+
           <button
             onClick={() => void handleLoadDemoRallies()}
             className="px-2.5 py-1.5 rounded-lg bg-violet-500/20 border border-violet-400/50 text-violet-200 text-xs font-semibold inline-flex items-center gap-1"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Load Demos</span>
+            <span className="hidden sm:inline">Demos</span>
           </button>
         </div>
       </header>
 
       <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5 flex flex-col gap-5">
-        {/* Horizontal VAR Event History Strip */}
-        <section className="space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-              <Film className="w-3.5 h-3.5 text-cyan-400" />
-              VAR Event Timeline ({varEvents.length})
-            </h2>
-            <div className="flex items-center gap-1.5">
-              <button
-                disabled={varEvents.length === 0}
-                onClick={() => exportVarEventsJSON(varEvents, calibration)}
-                className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-[10px] font-semibold text-cyan-300 inline-flex items-center gap-1 disabled:opacity-40"
-              >
-                <Download className="w-3 h-3" />
-                JSON
-              </button>
-              <button
-                disabled={varEvents.length === 0}
-                onClick={() => exportVarEventsCSV(varEvents)}
-                className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-[10px] font-semibold text-emerald-300 inline-flex items-center gap-1 disabled:opacity-40"
-              >
-                <Download className="w-3 h-3" />
-                CSV
-              </button>
-              {varEvents.length > 0 && (
-                <button
-                  onClick={clearVarEvents}
-                  className="p-1 rounded text-slate-500 hover:text-rose-400"
-                  title="Clear all VAR events"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-          </div>
-
-          {varEvents.length === 0 ? (
-            <div className="p-4 rounded-xl border border-dashed border-slate-800 bg-slate-900/30 text-xs text-slate-400 flex flex-wrap items-center justify-between gap-2">
-              <span>No VAR events analyzed yet. Import a video, record a clip, or load the 4 demo rallies.</span>
-              <button
-                onClick={() => void handleLoadDemoRallies()}
-                className="px-3 py-1 rounded-lg bg-cyan-400 text-slate-950 font-bold text-xs"
-              >
-                Load 4 Demo Rallies
-              </button>
-            </div>
-          ) : (
-            <div className="flex gap-2 overflow-x-auto pb-1">
-              {varEvents.map((ev) => {
-                const eff = ev.manualOverride ?? ev.verdict;
-                const isWinner = eff === 'MISSED_RETURN';
-                const isSel = selectedEvent?.id === ev.id;
-                const dur = Math.max(0.1, ev.clipEndSec - ev.clipStartSec).toFixed(1);
-                return (
-                  <button
-                    key={ev.id}
-                    onClick={() => selectVarEvent(ev.id)}
-                    className={`shrink-0 text-left px-3 py-2 rounded-xl border transition min-w-[185px] ${
-                      isSel
-                        ? 'bg-slate-800 border-cyan-400 shadow-lg shadow-cyan-500/10'
-                        : 'bg-slate-900/70 border-slate-800 hover:border-slate-600'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] font-mono-tabular text-slate-400">
-                        PT {ev.pointNumber}
-                      </span>
-                      <span className="inline-flex items-center gap-0.5 text-[9px] font-bold uppercase">
-                        {ev.hitConfirmed ? (
-                          <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                        ) : (
-                          <XCircle className="w-3 h-3 text-amber-400" />
-                        )}
-                        {ev.hitConfirmed ? 'HIT' : 'NO HIT'}
-                      </span>
-                    </div>
-                    <div className={`text-xs font-black mt-0.5 ${isWinner ? 'text-emerald-300' : 'text-rose-300'}`}>
-                      {formatVerdictLabel(eff)}
-                      {ev.distanceOutCm > 0 ? ` (+${ev.distanceOutCm}cm)` : ''}
-                    </div>
-                    <div className="text-[10px] font-mono-tabular text-slate-400 mt-0.5">
-                      {ev.peakSpeedKmh} km/h • {dur}s clip
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        {/* Active VAR Viewer */}
-        {selectedEvent && (
-          <VarViewer
-            event={selectedEvent}
-            videoUrl={clipUrl}
-            onOverrideVerdict={(v) => overrideEventVerdict(selectedEvent.id, v)}
-          />
-        )}
-
-        {/* Offline Clip Calibration + Analysis + Heatmap Grid */}
+        {/* Live Phone Camera + Calibration + Point Trigger + Persisted Heatmap */}
         <section className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-          {/* Calibration & Analysis Runner */}
+          {/* Phone Stream & Calibration Panel */}
           <div className="xl:col-span-8 rounded-2xl border border-slate-800 bg-slate-900/50 overflow-hidden flex flex-col">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-800 bg-slate-900/80">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-800 bg-slate-900/80">
               <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-                <Video className="w-3.5 h-3.5 text-cyan-400" />
-                <span>{clipName || 'Video Calibration & Analysis'}</span>
+                <Camera className="w-3.5 h-3.5 text-cyan-400" />
+                <span>{remoteStream ? 'Live Phone Camera' : clipName || 'Camera & Calibration'}</span>
                 {calibrationValid && solvedElevationDeg !== null && (
                   <span className="text-[10px] font-mono-tabular px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300">
                     {activeCameraMode === 'side3d' ? 'Side-View 3D' : 'Overhead'} • {Math.round(solvedElevationDeg)}°
@@ -546,7 +1020,19 @@ export function ReplayDashboard() {
                 tapStep !== null || editMode === 'roi' ? 'cursor-crosshair touch-none' : ''
               }`}
             >
-              {clipUrl ? (
+              {/* Live Remote Phone <video> (kept mounted with opacity-0 when inactive) */}
+              <video
+                ref={remoteVideoRef}
+                muted
+                playsInline
+                autoPlay
+                className={`absolute inset-0 w-full h-full object-contain transition-opacity ${
+                  remoteStream ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                }`}
+              />
+
+              {/* Imported Offline Video (when no live phone stream) */}
+              {!remoteStream && clipUrl && (
                 <video
                   src={clipUrl}
                   muted
@@ -554,31 +1040,63 @@ export function ReplayDashboard() {
                   controls={editMode === 'none' && tapStep === null}
                   className="w-full h-full object-contain"
                 />
-              ) : (
+              )}
+
+              {/* Live Detection Status Pill */}
+              {remoteStream && (
+                <div
+                  className={`absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] font-bold uppercase tracking-wider backdrop-blur pointer-events-none ${
+                    liveCandidate || liveSample
+                      ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                      : 'bg-slate-950/80 border-amber-500/40 text-amber-300'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      liveCandidate || liveSample ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                    }`}
+                  />
+                  {liveCandidate || liveSample
+                    ? `Ball Detected (${liveSample ? `${liveSample.speedKmh.toFixed(0)} km/h` : 'LOCK'})`
+                    : 'Searching Ball'}
+                </div>
+              )}
+
+              {/* Empty state when neither phone stream nor local clip */}
+              {!remoteStream && !clipUrl && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center">
-                  <Upload className="w-8 h-8 text-slate-600" />
-                  <div className="text-sm font-semibold text-slate-300">
-                    Import or Record a Table Tennis Clip
+                  <QrCode className="w-9 h-9 text-cyan-400/80" />
+                  <div className="space-y-1">
+                    <div className="text-sm font-semibold text-slate-200">
+                      {connectionMessage || `Waiting for Phone Camera (${roomCode})`}
+                    </div>
+                    <p className="text-xs text-slate-400 max-w-sm">
+                      Scan the QR code with your phone to stream horizontally, store bounces in the
+                      heatmap, and save SCORE/OUT replays to local database.
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-500 max-w-sm">
-                    Calibrate the 4 table corners once, then run offline analysis for hybrid
-                    static-ball anchoring, bat-contact HIT/NO-HIT detection, and causal VAR slicing.
-                  </p>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap justify-center gap-2">
                     <button
-                      onClick={() => videoInputRef.current?.click()}
+                      onClick={() => setShowQrModal(true)}
                       className="px-3.5 py-2 rounded-xl bg-cyan-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5"
                     >
-                      <Upload className="w-3.5 h-3.5" />
-                      Choose Video (.mp4/.webm)
+                      <QrCode className="w-3.5 h-3.5" />
+                      Show QR Code
                     </button>
-                    <Link
-                      to="/record"
-                      className="px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 font-semibold text-xs inline-flex items-center gap-1.5"
+                    <button
+                      onClick={() => hostRef.current?.reconnect()}
+                      className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 font-semibold text-xs inline-flex items-center gap-1.5"
                     >
-                      <Video className="w-3.5 h-3.5 text-rose-400" />
-                      Record New
-                    </Link>
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Reconnect
+                    </button>
+                    <button
+                      onClick={() => videoInputRef.current?.click()}
+                      className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 font-semibold text-xs inline-flex items-center gap-1.5"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-cyan-400" />
+                      Import Video
+                    </button>
                   </div>
                 </div>
               )}
@@ -606,7 +1124,7 @@ export function ReplayDashboard() {
                 </div>
               )}
 
-              {/* Calibration Wireframe SVG */}
+              {/* Calibration Wireframe + Live Tracking Reticle */}
               <svg
                 viewBox="0 0 1 1"
                 preserveAspectRatio="none"
@@ -645,6 +1163,16 @@ export function ReplayDashboard() {
                       strokeWidth="0.0028"
                     />
                   </g>
+                )}
+                {liveCandidate && (
+                  <circle
+                    cx={liveCandidate.x}
+                    cy={liveCandidate.y}
+                    r="0.02"
+                    fill="rgba(16,185,129,0.16)"
+                    stroke="#10b981"
+                    strokeWidth="0.004"
+                  />
                 )}
               </svg>
 
@@ -710,7 +1238,7 @@ export function ReplayDashboard() {
                 ))}
             </div>
 
-            {/* Calibration Footer + Offline Analyze Trigger */}
+            {/* Calibration Footer + Offline Analyze */}
             <div className="p-3 border-t border-slate-800 bg-slate-900/80 space-y-2.5">
               <div className="flex flex-wrap items-center gap-2.5">
                 <div className="flex items-center gap-1.5">
@@ -751,6 +1279,21 @@ export function ReplayDashboard() {
                   />
                   <span className="font-mono-tabular w-5">{calibration.threshold}</span>
                 </label>
+
+                <button
+                  onClick={() => {
+                    liveWorkerRef.current?.postMessage({ type: 'RESET' });
+                    rallySamplesRef.current = [];
+                    rallyBatsRef.current = [];
+                    rallyBouncesRef.current = [];
+                    setLiveSnapshot({ liveSample: null, liveCandidate: null });
+                  }}
+                  className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-[10px] font-semibold text-slate-300 inline-flex items-center gap-1"
+                  title="Refresh background model"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reset BG
+                </button>
 
                 <div className="flex items-center gap-1 ml-auto flex-wrap">
                   <select
@@ -807,38 +1350,40 @@ export function ReplayDashboard() {
                 </div>
               </div>
 
-              {/* Analyze Button + Progress Bar */}
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  disabled={!clipUrl || !calibrationValid || isAnalyzing}
-                  onClick={() => void handleAnalyze()}
-                  className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black text-xs inline-flex items-center gap-1.5 shadow-lg shadow-emerald-500/20"
-                >
-                  <Play className="w-3.5 h-3.5 fill-slate-950" />
-                  {isAnalyzing ? 'Analyzing...' : 'Analyze Clip (Offline VAR)'}
-                </button>
-                {isAnalyzing && (
+              {/* Offline Analyze Row (when imported video is loaded) */}
+              {!remoteStream && clipUrl && (
+                <div className="flex flex-wrap items-center gap-3">
                   <button
-                    onClick={() => abortRef.current?.abort()}
-                    className="px-2.5 py-1.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs font-semibold"
+                    disabled={!calibrationValid || isAnalyzing}
+                    onClick={() => void handleAnalyzeOffline()}
+                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black text-xs inline-flex items-center gap-1.5"
                   >
-                    Cancel
+                    <Play className="w-3.5 h-3.5 fill-slate-950" />
+                    {isAnalyzing ? 'Analyzing...' : 'Analyze Imported Clip'}
                   </button>
-                )}
-                {analyzeStage && (
-                  <div className="flex-1 min-w-[180px] space-y-1">
-                    <div className="text-[10px] font-mono-tabular text-slate-300">
-                      {analyzeStage} ({analyzeProgress}%)
+                  {isAnalyzing && (
+                    <button
+                      onClick={() => abortRef.current?.abort()}
+                      className="px-2.5 py-1.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs font-semibold"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                  {analyzeStage && (
+                    <div className="flex-1 min-w-[160px] space-y-1">
+                      <div className="text-[10px] font-mono-tabular text-slate-300">
+                        {analyzeStage} ({analyzeProgress}%)
+                      </div>
+                      <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full bg-cyan-400 transition-all"
+                          style={{ width: `${analyzeProgress}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                      <div
-                        className="h-full bg-cyan-400 transition-all"
-                        style={{ width: `${analyzeProgress}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
 
               {(!calibrationValid || analyzeError) && (
                 <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
@@ -848,35 +1393,239 @@ export function ReplayDashboard() {
             </div>
           </div>
 
-          {/* Right Sidebar: Top-Down Bounce Heatmap & Quick Stats */}
+          {/* Right Sidebar: Record SCORE/OUT Trigger + Persisted Bounce Heatmap */}
           <aside className="xl:col-span-4 flex flex-col gap-4">
+            {/* Save Recorded Clip on SCORE / OUT */}
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
               <div className="flex items-center justify-between">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                  Session Bounce Heatmap
-                </h3>
-                <span className="text-[10px] font-mono-tabular text-slate-500">274×152.5 cm</span>
+                <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-300">
+                  <Flag className="w-3.5 h-3.5 text-cyan-400" />
+                  Save Replay to Local DB
+                </div>
+                <span className="text-[10px] font-mono-tabular text-slate-500">Keys: S / O</span>
               </div>
-              <HeatmapCanvas bounces={allBounces} />
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  disabled={savingPoint}
+                  onClick={() => void commitLivePoint('SCORE')}
+                  className="py-3 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-black text-sm flex items-center justify-center gap-1.5 shadow-lg shadow-emerald-500/20"
+                >
+                  <CheckCircle2 className="w-4 h-4 stroke-[2.5]" />
+                  {savingPoint ? 'Saving...' : 'SCORE'}
+                </button>
+                <button
+                  disabled={savingPoint}
+                  onClick={() => void commitLivePoint('OUT')}
+                  className="py-3 px-3 rounded-xl bg-rose-500 hover:bg-rose-400 disabled:opacity-50 text-white font-black text-sm flex items-center justify-center gap-1.5 shadow-lg shadow-rose-500/20"
+                >
+                  <XCircle className="w-4 h-4 stroke-[2.5]" />
+                  {savingPoint ? 'Saving...' : 'OUT'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-center">
+                <div className="rounded-lg bg-slate-950/80 border border-slate-800 py-1.5">
+                  <div className="text-[9px] uppercase text-slate-500">Peak Speed</div>
+                  <div className="text-sm font-bold font-mono-tabular text-amber-300">
+                    {livePeakSpeedKmh.toFixed(1)} km/h
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-950/80 border border-slate-800 py-1.5">
+                  <div className="text-[9px] uppercase text-slate-500">Live Shots</div>
+                  <div className="text-sm font-bold font-mono-tabular text-cyan-300">
+                    {liveShotCount}
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-2 text-xs">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                ML Dataset Helper
-              </h3>
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                Pause any analyzed clip inside the VAR Viewer above and tap{' '}
-                <strong className="text-cyan-300">Save Frame</strong> to export clean PNG frames
-                for labeling <code className="text-slate-200">ball</code> &amp;{' '}
-                <code className="text-slate-200">bat</code> in CVAT / Roboflow / Label Studio.
-              </p>
-              <div className="text-[10px] text-slate-500 font-mono-tabular">
-                ONNX Hook: {calibration.useOnnxDetector ? 'Enabled' : 'Classical Fallback Active'}
+            {/* Persisted Session Bounce Heatmap + RESET button */}
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                    Bounce Heatmap ({heatmapBounces.length})
+                  </h3>
+                  <div className="text-[9px] text-slate-500">Saved locally across refreshes</div>
+                </div>
+                <button
+                  disabled={heatmapBounces.length === 0}
+                  onClick={resetHeatmap}
+                  className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-[10px] font-bold text-rose-300 inline-flex items-center gap-1 disabled:opacity-40"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reset Heatmap
+                </button>
               </div>
+              <HeatmapCanvas bounces={heatmapBounces} />
             </div>
           </aside>
         </section>
+
+        {/* Saved Recordings VAR Timeline (with per-item Delete + Clear All) */}
+        <section className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+              <Film className="w-3.5 h-3.5 text-cyan-400" />
+              Local Recorded Replays ({varEvents.length})
+            </h2>
+            <div className="flex items-center gap-1.5">
+              <button
+                disabled={varEvents.length === 0}
+                onClick={() => exportVarEventsJSON(varEvents, calibration)}
+                className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-[10px] font-semibold text-cyan-300 inline-flex items-center gap-1 disabled:opacity-40"
+              >
+                <Download className="w-3 h-3" />
+                JSON
+              </button>
+              <button
+                disabled={varEvents.length === 0}
+                onClick={() => exportVarEventsCSV(varEvents)}
+                className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-[10px] font-semibold text-emerald-300 inline-flex items-center gap-1 disabled:opacity-40"
+              >
+                <Download className="w-3 h-3" />
+                CSV
+              </button>
+              {varEvents.length > 0 && (
+                <button
+                  onClick={() => void clearVarEvents()}
+                  className="px-2 py-1 rounded bg-rose-500/15 border border-rose-500/40 text-[10px] font-bold text-rose-300 inline-flex items-center gap-1"
+                  title="Delete all saved recordings from local database"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  Clear All
+                </button>
+              )}
+            </div>
+          </div>
+
+          {varEvents.length === 0 ? (
+            <div className="p-4 rounded-xl border border-dashed border-slate-800 bg-slate-900/30 text-xs text-slate-400 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                No saved replays yet. Stream from your phone and press <strong className="text-emerald-400">SCORE</strong> /{' '}
+                <strong className="text-rose-400">OUT</strong> (or enable Auto-VAR), or load the demo rallies.
+              </span>
+              <button
+                onClick={() => void handleLoadDemoRallies()}
+                className="px-3 py-1 rounded-lg bg-cyan-400 text-slate-950 font-bold text-xs"
+              >
+                Load 4 Demo Rallies
+              </button>
+            </div>
+          ) : (
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {varEvents.map((ev) => {
+                const eff = ev.manualOverride ?? ev.verdict;
+                const isWinner = eff === 'MISSED_RETURN';
+                const isSel = selectedEvent?.id === ev.id;
+                const dur = Math.max(0.1, ev.clipEndSec - ev.clipStartSec).toFixed(1);
+                return (
+                  <div
+                    key={ev.id}
+                    onClick={() => selectVarEvent(ev.id)}
+                    className={`group relative shrink-0 text-left px-3 py-2 rounded-xl border transition min-w-[195px] cursor-pointer ${
+                      isSel
+                        ? 'bg-slate-800 border-cyan-400 shadow-lg shadow-cyan-500/10'
+                        : 'bg-slate-900/70 border-slate-800 hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono-tabular text-slate-400 inline-flex items-center gap-1">
+                        PT {ev.pointNumber}
+                        {ev.hasVideoBlob && (
+                          <Video className="w-3 h-3 text-cyan-400" aria-label="Has local video clip" />
+                        )}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="inline-flex items-center gap-0.5 text-[9px] font-bold uppercase">
+                          {ev.hitConfirmed ? (
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                          ) : (
+                            <XCircle className="w-3 h-3 text-amber-400" />
+                          )}
+                          {ev.hitConfirmed ? 'HIT' : 'NO HIT'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void deleteVarEvent(ev.id);
+                          }}
+                          className="p-1 rounded bg-slate-950/70 hover:bg-rose-500/25 text-slate-400 hover:text-rose-300 border border-transparent hover:border-rose-500/40"
+                          title="Delete this recording"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className={`text-xs font-black mt-0.5 ${isWinner ? 'text-emerald-300' : 'text-rose-300'}`}>
+                      {formatVerdictLabel(eff)}
+                      {ev.distanceOutCm > 0 ? ` (+${ev.distanceOutCm}cm)` : ''}
+                    </div>
+                    <div className="text-[10px] font-mono-tabular text-slate-400 mt-0.5">
+                      {ev.peakSpeedKmh} km/h • {dur}s clip
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Synchronized VAR Video + 3D Table Viewer */}
+        {selectedEvent && (
+          <VarViewer
+            event={selectedEvent}
+            videoUrl={replayVideoUrl}
+            onOverrideVerdict={(v) => overrideEventVerdict(selectedEvent.id, v)}
+          />
+        )}
       </main>
+
+      {/* QR Pairing Modal */}
+      {showQrModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowQrModal(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-slate-700 bg-slate-900 p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-white">Pair Phone Horizontal Camera</h3>
+              <button
+                onClick={() => setShowQrModal(false)}
+                className="p-1 rounded text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-white rounded-xl p-3 flex items-center justify-center mx-auto w-56 h-56">
+              {qrUrl && <img src={qrUrl} alt="Pairing QR" className="w-full h-full" />}
+            </div>
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={roomCode}
+                  onChange={(e) => setRoomCode(normalizeRoomCode(e.target.value))}
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono-tabular font-bold text-cyan-300"
+                />
+                <button
+                  onClick={() => hostRef.current?.reconnect()}
+                  className="px-3 py-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 text-xs font-semibold text-cyan-300 flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reconnect
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400 text-center break-all">{cameraPairUrl}</p>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

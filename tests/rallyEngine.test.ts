@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { analyzeRallyEvents } from '../src/cv/rallyEngine';
 import { computeDynamicVarWindow, MAX_VAR_CLIP_SEC, MIN_VAR_CLIP_SEC } from '../src/replay/varClipper';
+import {
+  clearVarEventsStore,
+  deleteVarEventAndVideo,
+  loadVarEvents,
+  loadVarVideoBlob,
+  saveVarEventWithVideo,
+} from '../src/replay/varStore';
 import type { BallSample, BounceEvent, ContactEvent } from '../src/types/telemetry';
 
 function makeSample(
@@ -127,5 +134,50 @@ describe('rallyEngine (automatic VAR verdicts)', () => {
     const events = analyzeRallyEvents(samples, [], [], contacts, 3.0);
     expect(events[0].verdict).toBe('NO_CONTACT_FAULT');
     expect(events[0].hitConfirmed).toBe(false);
+  });
+});
+
+describe('varStore (local DB save, load video blob, delete, clear)', () => {
+  it('saves VAR event + video blob, loads them, deletes single item, and clears all', async () => {
+    await clearVarEventsStore();
+    const dummyBlob = new Blob(['test-video'], { type: 'video/webm' });
+    const ev1 = {
+      id: 'ev-1',
+      pointNumber: 1,
+      createdAt: '2026-12-22T05:00:00.000Z',
+      verdict: 'OUT_LONG' as const,
+      winnerSide: 'near' as const,
+      hitConfirmed: true,
+      minBatDistPx: 5,
+      reviewSuggested: false,
+      distanceOutCm: 10,
+      peakSpeedKmh: 50,
+      avgSpeedKmh: 40,
+      shotCount: 1,
+      clipStartSec: 0,
+      clipEndSec: 2,
+      bookmarks: { originMarkerSec: 0.4, netCrossMarkerSec: 0.9, decisiveEventMarkerSec: 1.4 },
+      samples: [],
+      batSamples: [],
+      bounces: [],
+      contacts: [],
+    };
+    const ev2 = { ...ev1, id: 'ev-2', pointNumber: 2, createdAt: '2026-12-22T05:01:00.000Z' };
+
+    await saveVarEventWithVideo(ev1, dummyBlob);
+    await saveVarEventWithVideo(ev2, null);
+
+    let list = await loadVarEvents();
+    expect(list.length).toBe(2);
+    expect((await loadVarVideoBlob('ev-1'))?.size).toBe(dummyBlob.size);
+
+    await deleteVarEventAndVideo('ev-1');
+    list = await loadVarEvents();
+    expect(list.length).toBe(1);
+    expect(list[0].id).toBe('ev-2');
+    expect(await loadVarVideoBlob('ev-1')).toBeNull();
+
+    await clearVarEventsStore();
+    expect((await loadVarEvents()).length).toBe(0);
   });
 });

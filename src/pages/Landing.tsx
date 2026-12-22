@@ -1,14 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
+import QRCode from 'qrcode';
 import {
   Activity,
+  Camera,
   CheckCircle2,
   Film,
+  QrCode,
   Sparkles,
   Upload,
   Video,
   XCircle,
 } from 'lucide-react';
+import { useAppStore } from '../app/store';
 import { VarViewer } from '../scene/VarViewer';
 import {
   type DemoRalliesFixture,
@@ -17,8 +21,31 @@ import {
 } from '../types/telemetry';
 
 export function Landing() {
+  const roomCode = useAppStore((s) => s.roomCode);
   const [fixture, setFixture] = useState<DemoRalliesFixture | null>(null);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [qrUrl, setQrUrl] = useState('');
+
+  const cameraPairUrl = useMemo(() => {
+    const base = window.location.href.split('#')[0];
+    return `${base}#/camera?room=${encodeURIComponent(roomCode)}`;
+  }, [roomCode]);
+
+  useEffect(() => {
+    let active = true;
+    QRCode.toDataURL(cameraPairUrl, {
+      width: 180,
+      margin: 1,
+      color: { dark: '#020617', light: '#f8fafc' },
+    })
+      .then((u) => {
+        if (active) setQrUrl(u);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [cameraPairUrl]);
 
   useEffect(() => {
     let active = true;
@@ -58,14 +85,21 @@ export function Landing() {
 
           <div className="flex items-center gap-2">
             <Link
-              to="/record"
+              to={`/camera?room=${encodeURIComponent(roomCode)}`}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-200 bg-slate-900 border border-slate-700/80 hover:border-cyan-500/60 transition"
             >
-              <Video className="w-3.5 h-3.5 text-cyan-400" />
+              <Camera className="w-3.5 h-3.5 text-cyan-400" />
+              Phone Camera
+            </Link>
+            <Link
+              to="/record"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-200 bg-slate-900 border border-slate-700/80 hover:border-cyan-500/60 transition"
+            >
+              <Video className="w-3.5 h-3.5 text-rose-400" />
               Record
             </Link>
             <Link
-              to="/replay"
+              to={`/replay?room=${encodeURIComponent(roomCode)}`}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-950 bg-cyan-400 hover:bg-cyan-300 transition shadow-md shadow-cyan-500/20"
             >
               <Film className="w-3.5 h-3.5" />
@@ -149,34 +183,53 @@ export function Landing() {
         {/* Live 3D VAR Demo Viewer */}
         {activeEvent && <VarViewer event={activeEvent} />}
 
-        {/* Architecture Strip */}
-        <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 p-4 space-y-1">
-            <div className="text-xs font-bold text-cyan-300 uppercase tracking-wider">
-              1. Hybrid Ball Anchor
+        {/* Quick Pair Phone Camera + Architecture Strip */}
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-5 rounded-xl border border-cyan-500/30 bg-slate-900/60 p-4 flex items-center gap-4">
+            <div className="w-24 h-24 rounded-lg bg-white p-1.5 shrink-0 flex items-center justify-center">
+              {qrUrl ? <img src={qrUrl} alt="Pair Phone QR" className="w-full h-full" /> : <QrCode className="w-7 h-7 text-slate-400" />}
             </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Combines frame-differencing + static background subtraction with a periodic
-              appearance anchor so resting balls stay pinned on the table instead of drifting.
-            </p>
+            <div className="space-y-1.5 min-w-0">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-cyan-400">
+                Pair Phone as Horizontal Camera
+              </div>
+              <div className="text-sm font-mono-tabular font-bold text-white">{roomCode}</div>
+              <div className="flex flex-wrap gap-1.5">
+                <Link
+                  to={`/camera?room=${encodeURIComponent(roomCode)}`}
+                  className="px-2.5 py-1 rounded-lg bg-cyan-400 text-slate-950 font-bold text-[11px]"
+                >
+                  Open Phone Camera
+                </Link>
+                <Link
+                  to={`/replay?room=${encodeURIComponent(roomCode)}`}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-semibold text-[11px]"
+                >
+                  Open Tablet
+                </Link>
+              </div>
+            </div>
           </div>
-          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 p-4 space-y-1">
-            <div className="text-xs font-bold text-emerald-300 uppercase tracking-wider">
-              2. Bat-Contact Inference
+
+          <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 p-4 space-y-1">
+              <div className="text-xs font-bold text-emerald-300 uppercase tracking-wider">
+                Persistent Bounce Heatmap
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Stores every tracked bounce locally across refreshes with one-tap{' '}
+                <strong className="text-rose-300">Reset Heatmap</strong> and IN/OUT + side filters.
+              </p>
             </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Detects red & black paddles (plus pluggable ONNX YOLO-nano hook), confirming HIT vs
-              NO HIT via ±3 frame proximity, velocity reversal, and optional audio spikes.
-            </p>
-          </div>
-          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 p-4 space-y-1">
-            <div className="text-xs font-bold text-amber-300 uppercase tracking-wider">
-              3. Causal Dynamic VAR
+            <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 p-4 space-y-1">
+              <div className="text-xs font-bold text-amber-300 uppercase tracking-wider">
+                Local DB Replays + Delete
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                SCORE / OUT &amp; Auto-VAR save synchronized video + 3D telemetry to IndexedDB with
+                per-clip and bulk delete controls.
+              </p>
             </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Slices every point from the opponent&apos;s prior stroke/bounce through impact +
-              post-roll (`1.5–6.0s`) with clickable Origin → Net → Impact bookmarks.
-            </p>
           </div>
         </section>
       </main>

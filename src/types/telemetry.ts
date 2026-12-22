@@ -123,6 +123,7 @@ export interface VarEvent {
   bounces: BounceEvent[];
   contacts: ContactEvent[];
   manualOverride?: PointVerdict;
+  hasVideoBlob?: boolean;
 }
 
 export interface DemoRalliesFixture {
@@ -132,6 +133,14 @@ export interface DemoRalliesFixture {
 }
 
 export type CameraPreset = 'iso' | 'top' | 'side' | 'pov';
+
+export type ConnectionState =
+  | 'idle'
+  | 'connecting'
+  | 'waiting'
+  | 'connected'
+  | 'reconnecting'
+  | 'error';
 
 export interface DetectionCandidate {
   x: number;          // normalized [0..1]
@@ -195,6 +204,50 @@ export type AnalyzeWorkerOutMessage =
   | {
       type: 'COMPLETE';
       result: AnalyzeSummaryResult;
+    }
+  | {
+      type: 'ERROR';
+      message: string;
+    };
+
+export type LiveWorkerInMessage =
+  | {
+      type: 'INIT';
+      calibration: TableCalibration;
+    }
+  | {
+      type: 'UPDATE_CALIBRATION';
+      calibration: TableCalibration;
+    }
+  | {
+      type: 'PROCESS_FRAME';
+      t: number;
+      bitmap?: ImageBitmap;
+      rgba?: ArrayBuffer;
+      width: number;
+      height: number;
+    }
+  | {
+      type: 'RESET';
+    };
+
+export type LiveWorkerOutMessage =
+  | {
+      type: 'READY';
+      validCalibration: boolean;
+      reason?: string;
+      elevationDeg?: number;
+      activeCameraMode?: 'side3d' | 'overhead';
+    }
+  | {
+      type: 'TELEMETRY';
+      t: number;
+      sample: BallSample | null;
+      bats: BatSample[];
+      bounce: BounceEvent | null;
+      candidate: DetectionCandidate | null;
+      procMs: number;
+      fps: number;
     }
   | {
       type: 'ERROR';
